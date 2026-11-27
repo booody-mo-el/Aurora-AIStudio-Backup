@@ -8,7 +8,6 @@ import {
   Clapperboard,
   Compass,
   Download,
-  ExternalLink,
   Film as FilmIcon,
   Flag,
   Flame,
@@ -55,6 +54,7 @@ import {
   isPublicDomainClassic,
   isVerifiedFullFeature,
   isVerifiedShort,
+  mergeCatalogSources,
   normalizeTitle,
   title,
   validateFreeFilmCatalogEntry
@@ -68,6 +68,7 @@ import type {
   Person,
   Profile,
   ReviewItem,
+  SourceRuntimeStatus,
   WatchHistoryEntry,
   WatchProvider,
   WatchProvidersBundle
@@ -246,8 +247,6 @@ function App() {
   const [personalizedRecs, setPersonalizedRecs] = useState<Film[]>([]);
   const [people, setPeople] = useState<Person[]>([]);
   const [heroIndex, setHeroIndex] = useState(0);
-  const [heroProviders, setHeroProviders] = useState<WatchProvidersBundle | null>(null);
-  const heroProvidersCacheRef = useRef<Map<string, WatchProvidersBundle | null>>(new Map());
 
   // Dynamic modern movie section pages (/latest, /trending, /new-releases, /coming-soon, /popular, /top-rated)
   const [sectionItems, setSectionItems] = useState<Film[]>([]);
@@ -350,26 +349,17 @@ function App() {
 
   // Free Films & Admin Curated Sources
   const [customSources, setCustomSources] = useState<FreeFilm[]>([]);
+  const [sourceRuntimeChecks, setSourceRuntimeChecks] = useState<Record<string, SourceRuntimeStatus>>({});
   const [featuredConfig, setFeaturedConfig] = useState<{
     heroTmdbIds: number[];
     curatedShelfTitle: string;
     disabledSourceIds: string[];
   }>({ heroTmdbIds: [], curatedShelfTitle: 'Watch full movies free', disabledSourceIds: [] });
 
-  const allFreeFilms = useMemo(() => {
-    const disabled = new Set(featuredConfig.disabledSourceIds || []);
-    const builtIn = baseFreeFilms.filter(f => !disabled.has(f.id));
-    const merged = [...customSources, ...builtIn];
-    const seen = new Set<string>();
-    const out: FreeFilm[] = [];
-    for (const entry of merged) {
-      if (!seen.has(entry.id) && validateFreeFilmCatalogEntry(entry)) {
-        seen.add(entry.id);
-        out.push(entry);
-      }
-    }
-    return out;
-  }, [customSources, featuredConfig]);
+  const allFreeFilms = useMemo(
+    () => mergeCatalogSources(customSources, baseFreeFilms, featuredConfig.disabledSourceIds || []),
+    [customSources, featuredConfig]
+  );
 
   const verifiedFullFeatures = useMemo(() => allFreeFilms.filter(isVerifiedFullFeature), [allFreeFilms]);
   const verifiedShorts = useMemo(() => allFreeFilms.filter(isVerifiedShort), [allFreeFilms]);
@@ -387,6 +377,7 @@ function App() {
   const [detailItem, setDetailItem] = useState<any>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [detailPlayerOpen, setDetailPlayerOpen] = useState(false);
   const [trailer, setTrailer] = useState<any>(null);
   const [trailerLoading, setTrailerLoading] = useState(false);
   const [providerRegion, setProviderRegion] = useState<'EG' | 'US'>('EG');
@@ -419,6 +410,12 @@ function App() {
     const stored = readJsonStorage<{ preferred_playback_speed?: number }>(prefsStorageKey, {});
     const val = Number(stored.preferred_playback_speed);
     return Number.isFinite(val) && val >= 0.5 && val <= 2 ? val : 1;
+  });
+  const [preferredSubtitleLang, setPreferredSubtitleLang] = useState<string>(() => {
+    const stored = readJsonStorage<{ preferred_subtitle_lang?: string }>(prefsStorageKey, {});
+    return typeof stored.preferred_subtitle_lang === 'string' && stored.preferred_subtitle_lang.trim()
+      ? stored.preferred_subtitle_lang.trim()
+      : 'off';
   });
 
   const recoveryFlowRef = useRef(false);
@@ -460,6 +457,9 @@ function App() {
           );
         }
         if (data.featuredConfig) setFeaturedConfig(data.featuredConfig);
+        if (data.sourceRuntimeChecks && typeof data.sourceRuntimeChecks === 'object') {
+          setSourceRuntimeChecks(data.sourceRuntimeChecks);
+        }
       })
       .catch(() => {});
   }
@@ -476,7 +476,7 @@ function App() {
 
   function go(next: string) {
     history.pushState({}, '', next);
-    setPath(next);
+    setPath(next.split('?')[0]);
     setQuery('');
     setSearchFocused(false);
     scrollTo(0, 0);
@@ -486,7 +486,7 @@ function App() {
     setAutoResumeSeconds(resumeAtSeconds && resumeAtSeconds >= 5 ? resumeAtSeconds : null);
     setSelectedFreeFilmId(filmId);
     trackAnalytics('play_start', filmId);
-    go('/free-films');
+    go(`/watch/${encodeURIComponent(filmId)}`);
   }
 
   // Persist active profile id and load profile-scoped local state when activeProfile changes
@@ -735,16 +735,25 @@ function App() {
     // Load user playback preferences from Supabase
     client
       .from('user_preferences')
-      .select('preferred_playback_speed')
+      .select('preferred_playback_speed, preferred_subtitle_lang')
       .eq('user_id', user.id)
       .maybeSingle()
       .then(({ data }: any) => {
         if (cancelled || !data) return;
         const speed = Number(data.preferred_playback_speed);
+        const subLang = typeof data.preferred_subtitle_lang === 'string' && data.preferred_subtitle_lang.trim()
+          ? data.preferred_subtitle_lang.trim()
+          : undefined;
+        const nextStored = readJsonStorage<Record<string, unknown>>(prefsStorageKey, {});
         if (Number.isFinite(speed) && speed >= 0.5 && speed <= 2) {
           setPreferredPlaybackSpeed(speed);
-          writeJsonStorage(prefsStorageKey, { preferred_playback_speed: speed });
+          nextStored.preferred_playback_speed = speed;
         }
+        if (subLang) {
+          setPreferredSubtitleLang(subLang);
+          nextStored.preferred_subtitle_lang = subLang;
+        }
+        writeJsonStorage(prefsStorageKey, nextStored);
       }, () => {});
 
     // Load watch history from Supabase & merge with local (including uploading newer local guest entries)
@@ -1046,31 +1055,6 @@ function App() {
 
   const hero = heroSlides[heroIndex % Math.max(heroSlides.length, 1)] || trending[0] || null;
 
-  // Fetch watch providers for the active Hero slide so Hero CTA is 100% honest
-  useEffect(() => {
-    if (!hero || path !== '/') {
-      setHeroProviders(null);
-      return;
-    }
-    const mt = hero.media_type === 'tv' ? 'tv' : 'movie';
-    const key = `${mt}:${hero.id}:${providerRegion}`;
-    if (heroProvidersCacheRef.current.has(key)) {
-      setHeroProviders(heroProvidersCacheRef.current.get(key) || null);
-      return;
-    }
-    let cancelled = false;
-    fetch(`/api/watch-providers?mediaType=${encodeURIComponent(mt)}&id=${encodeURIComponent(String(hero.id))}&region=${encodeURIComponent(providerRegion)}`)
-      .then(r => (r.ok ? r.json() : null))
-      .then((bundle: WatchProvidersBundle | null) => {
-        heroProvidersCacheRef.current.set(key, bundle);
-        if (!cancelled) setHeroProviders(bundle);
-      })
-      .catch(() => {
-        if (!cancelled) setHeroProviders(null);
-      });
-    return () => { cancelled = true; };
-  }, [hero?.id, hero?.media_type, path, providerRegion]);
-
   useEffect(() => {
     if (heroSlides.length <= 1 || path !== '/') return;
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -1273,10 +1257,18 @@ function App() {
   }
 
   function updateUserPreferences(prefs: { preferred_playback_speed?: number; preferred_subtitle_lang?: string }) {
+    const stored = readJsonStorage<Record<string, unknown>>(prefsStorageKey, {});
     if (typeof prefs.preferred_playback_speed === 'number') {
       setPreferredPlaybackSpeed(prefs.preferred_playback_speed);
-      writeJsonStorage(prefsStorageKey, { preferred_playback_speed: prefs.preferred_playback_speed });
+      stored.preferred_playback_speed = prefs.preferred_playback_speed;
     }
+    if (typeof prefs.preferred_subtitle_lang === 'string') {
+      const nextSub = prefs.preferred_subtitle_lang.trim() || 'off';
+      setPreferredSubtitleLang(nextSub);
+      stored.preferred_subtitle_lang = nextSub;
+    }
+    writeJsonStorage(prefsStorageKey, stored);
+
     if (user && dbClient) {
       dbClient
         .from('user_preferences')
@@ -1284,6 +1276,7 @@ function App() {
           {
             user_id: user.id,
             preferred_playback_speed: prefs.preferred_playback_speed ?? preferredPlaybackSpeed,
+            preferred_subtitle_lang: prefs.preferred_subtitle_lang ?? preferredSubtitleLang,
             updated_at: new Date().toISOString()
           },
           { onConflict: 'user_id' }
@@ -1468,16 +1461,17 @@ function App() {
     if (googleError) { setBusy(false); setError(googleError.message); }
   }
 
-  // Detail & Celebrity loading
+  // Detail, Watch Theater & Celebrity loading
   const detail = path.match(/^\/(movie|tv)\/(\d+)/);
+  const watchMatch = path.match(/^\/watch\/([^/]+)$/);
   const celebrity = path.match(/^\/celebrity\/(\d+)/);
 
   useEffect(() => {
     setDetailItem(null);
     setDetailError('');
-    setWatchProviders(null);
     setSeasonEpisodes([]);
     setSelectedSeason(1);
+    setDetailPlayerOpen(Boolean(detail && location.search.includes('watch=1')));
     if (!detail) { setDetailLoading(false); return; }
     let cancelled = false;
     setDetailLoading(true);
@@ -1492,9 +1486,38 @@ function App() {
           if (firstSeason) setSelectedSeason(firstSeason.season_number);
         }
       })
-      .catch(() => { if (!cancelled) setDetailError('Could not load title details. Please try again later.'); })
+      .catch(() => {
+        if (cancelled) return;
+        const localMatch = detail[1] === 'movie'
+          ? allFreeFilms.find(f => f.tmdbId === Number(detail[2]))
+          : undefined;
+        if (localMatch) {
+          setDetailItem({
+            id: Number(detail[2]),
+            title: localMatch.title,
+            overview: localMatch.description,
+            release_date: `${localMatch.year}-01-01`,
+            runtime: Math.round(localMatch.runtimeSeconds / 60),
+            poster_path: localMatch.posterPath || localMatch.posterUrl || null,
+            backdrop_path: localMatch.backdropPath || null,
+            vote_average: 0,
+            media_type: 'movie',
+            genres: (localMatch.genres || []).map((name, i) => ({ id: i + 1, name }))
+          });
+        } else {
+          setDetailError('Could not load title details. Please try again later.');
+        }
+      })
       .finally(() => { if (!cancelled) setDetailLoading(false); });
 
+    return () => { cancelled = true; };
+  }, [path]);
+
+  // Separate informational watch-provider metadata lookup so changing providerRegion does not reset the player
+  useEffect(() => {
+    setWatchProviders(null);
+    if (!detail) { setWatchProvidersLoading(false); return; }
+    let cancelled = false;
     setWatchProvidersLoading(true);
     fetch(`/api/watch-providers?mediaType=${encodeURIComponent(detail[1])}&id=${encodeURIComponent(detail[2])}&region=${encodeURIComponent(providerRegion)}`)
       .then(async r => {
@@ -1507,7 +1530,6 @@ function App() {
       })
       .catch(() => {})
       .finally(() => { if (!cancelled) setWatchProvidersLoading(false); });
-
     return () => { cancelled = true; };
   }, [path, providerRegion]);
 
@@ -1741,10 +1763,10 @@ function App() {
           {releaseYear}{genresList.length ? ` · ${genresList.join(' · ')}` : ''}
         </div>
         {playback.status === 'verified-playable' && (
-          <div className="cardAvailability free">Playable Free · Direct Stream</div>
+          <div className="cardAvailability free">Playable on Aurora · {playback.shortLabel}</div>
         )}
         {playback.status === 'unavailable' && (
-          <div className="cardAvailability unavailable">Source Unverified</div>
+          <div className="cardAvailability unavailable">Unavailable on Aurora</div>
         )}
       </article>
     );
@@ -2013,13 +2035,8 @@ function App() {
     ? [...watchProviders.free, ...watchProviders.ads, ...watchProviders.flatrate, ...watchProviders.rent, ...watchProviders.buy]
     : [];
   const hasExternalProviders = detailProviderOffers.length > 0;
-  const detailPrimaryProvider = detailProviderOffers[0];
-  const detailPrimaryProviderUrl = detailPrimaryProvider?.watch_url || watchProviders?.link || '';
   const detailPlayback = detailItem
-    ? classifyMoviePlayback(detailItem, allFreeFilms, {
-        hasExternalProviders,
-        primaryProviderName: detailPrimaryProvider?.provider_name
-      })
+    ? classifyMoviePlayback(detailItem, allFreeFilms)
     : null;
   const detailLocalRecord = detail && detail[1] === 'movie' && detailItem ? findLocalArchiveRecord(detailItem, allFreeFilms) : undefined;
 
@@ -2037,17 +2054,7 @@ function App() {
     ? saved.some(item => item.id === detailItem.id && (item.media_type || 'movie') === (detail?.[1] || 'movie'))
     : false;
 
-  const heroOffers = heroProviders
-    ? [...heroProviders.free, ...heroProviders.ads, ...heroProviders.flatrate, ...heroProviders.rent, ...heroProviders.buy]
-    : [];
-  const heroPrimaryOffer = heroOffers[0];
-  const heroPrimaryOfferUrl = heroPrimaryOffer?.watch_url || heroProviders?.link || '';
-  const heroClassification = hero
-    ? classifyMoviePlayback(hero, allFreeFilms, {
-        hasExternalProviders: heroOffers.length > 0,
-        primaryProviderName: heroPrimaryOffer?.provider_name
-      })
-    : null;
+  const heroClassification = hero ? classifyMoviePlayback(hero, allFreeFilms) : null;
   const heroGenresList = hero ? getGenreNames(hero, hero.media_type === 'tv' ? tvGenres : movieGenres, 3) : [];
   const heroFallbackFree = !hero ? verifiedFullFeatures[0] || verifiedShorts[0] || null : null;
   const tmdbUnavailable = !homeLoading && !trending.length && !homeMovies.length && !homeShows.length && !topMovies.length;
@@ -2303,9 +2310,79 @@ function App() {
           supabaseAccessToken={sessionToken}
           userEmail={user?.email}
           builtinSources={baseFreeFilms}
+          allCatalogFilms={allFreeFilms}
+          discoveredMovies={dedupeById([...trending, ...trendingMovies, ...homeMovies, ...latestMovies, ...recentList, ...upcomingMovies, ...topMovies, ...movies])}
+          sourceRuntimeChecks={sourceRuntimeChecks}
           onSourcesUpdated={refreshCuratedSources}
           onOpenAuth={() => setAuth(true)}
         />
+      ) : watchMatch ? (
+        (() => {
+          const decodedWatchId = decodeURIComponent(watchMatch[1]);
+          const watchFilm =
+            allFreeFilms.find(f => f.id === decodedWatchId || (f.tmdbId && String(f.tmdbId) === decodedWatchId)) ||
+            selectedFreeFilm ||
+            allFreeFilms[0];
+          const watchPool = verifiedFullFeatures.length ? verifiedFullFeatures : allFreeFilms;
+          const watchIdx = watchPool.findIndex(f => f.id === watchFilm?.id);
+          const upNextFilm = watchIdx >= 0 && watchPool.length > 1 ? watchPool[(watchIdx + 1) % watchPool.length] : undefined;
+          const watchProgress = watchHistory.find(
+            h => h.free_film_id === watchFilm?.id || h.item_key === `free:${watchFilm?.id}`
+          );
+          return (
+            <main className="searchPage watchTheaterPage">
+              <div className="archiveFilmTop">
+                <div>
+                  <button
+                    className="backBtn"
+                    onClick={() => (watchFilm?.tmdbId ? go(`/movie/${watchFilm.tmdbId}`) : go('/free-films'))}
+                  >
+                    ← {watchFilm?.tmdbId ? 'Back to Movie Details' : 'Back to Free Films'}
+                  </button>
+                  <p className="eyebrow" style={{ marginTop: 12 }}>
+                    AURORA WATCH THEATER · {watchFilm?.year} · {watchFilm?.provider?.toUpperCase()}
+                  </p>
+                  <h1>{watchFilm?.title || 'Aurora Cinema'}</h1>
+                </div>
+                <div className="archiveTopActions">
+                  <button className="secondary" onClick={() => go('/free-films')}>Browse All Playable Films</button>
+                  {watchFilm?.itemUrl && (
+                    <a className="archiveSource" href={watchFilm.itemUrl} target="_blank" rel="noreferrer">
+                      View source record ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+              {watchFilm ? (
+                <article className="archiveFeature">
+                  <VideoPlayer
+                    key={`watch-${watchFilm.id}`}
+                    film={watchFilm}
+                    nextFilm={upNextFilm}
+                    autoplayNext={activeProfile.autoplay_next}
+                    autoPlayOnStart={true}
+                    savedProgressSeconds={watchProgress?.progress_seconds || 0}
+                    savedCompleted={watchProgress?.completed || false}
+                    autoResumeSeconds={autoResumeSeconds}
+                    initialPlaybackRate={preferredPlaybackSpeed}
+                    initialSubtitleLang={preferredSubtitleLang}
+                    onPreferencesChange={updateUserPreferences}
+                    onConsumeAutoResume={() => setAutoResumeSeconds(null)}
+                    onProgress={(ct, dur, force) => recordWatchProgress(watchFilm, ct, dur, force)}
+                    onPlayNext={nextId => openFreeFilm(nextId, 0)}
+                  />
+                </article>
+              ) : (
+                <div className="empty">
+                  <FilmIcon />
+                  <h2>No playable source selected</h2>
+                  <p>Select a verified movie from the Free Films library to start watching.</p>
+                  <button className="primary" onClick={() => go('/free-films')}>Browse Free Films</button>
+                </div>
+              )}
+            </main>
+          );
+        })()
       ) : path === '/account' ? (
         <main className="searchPage">
           <p className="eyebrow"><Settings size={14} /> PROTECTED ACCOUNT</p>
@@ -2377,6 +2454,59 @@ function App() {
           }}
         >
           <button className="backBtn" onClick={() => go('/')}>← Back</button>
+
+          {detailPlayerOpen && detailPlayback?.verifiedEntry && (
+            <section className="detailTheaterWrap" aria-label="Aurora In-Site Cinema Player">
+              <div className="detailTheaterHead">
+                <div>
+                  <p className="eyebrow">NOW STREAMING IN AURORA · {detailPlayback.playbackTier.toUpperCase()}</p>
+                  <h2>{title(detailItem || detailPlayback.verifiedEntry)}</h2>
+                </div>
+                <div className="archiveTopActions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => openFreeFilm(detailPlayback.verifiedEntry!.id)}
+                  >
+                    Open Full Theater Page
+                  </button>
+                  <button type="button" className="secondary" onClick={() => setDetailPlayerOpen(false)}>
+                    Close Player
+                  </button>
+                </div>
+              </div>
+              <VideoPlayer
+                key={`detail-player-${detailPlayback.verifiedEntry.id}`}
+                film={detailPlayback.verifiedEntry}
+                nextFilm={verifiedFullFeatures.find(f => f.id !== detailPlayback.verifiedEntry!.id)}
+                autoplayNext={activeProfile.autoplay_next}
+                autoPlayOnStart={true}
+                savedProgressSeconds={
+                  watchHistory.find(
+                    h =>
+                      h.free_film_id === detailPlayback.verifiedEntry!.id ||
+                      h.item_key === `free:${detailPlayback.verifiedEntry!.id}`
+                  )?.progress_seconds || 0
+                }
+                savedCompleted={
+                  watchHistory.find(
+                    h =>
+                      h.free_film_id === detailPlayback.verifiedEntry!.id ||
+                      h.item_key === `free:${detailPlayback.verifiedEntry!.id}`
+                  )?.completed || false
+                }
+                autoResumeSeconds={autoResumeSeconds}
+                initialPlaybackRate={preferredPlaybackSpeed}
+                initialSubtitleLang={preferredSubtitleLang}
+                onPreferencesChange={updateUserPreferences}
+                onConsumeAutoResume={() => setAutoResumeSeconds(null)}
+                onProgress={(ct, dur, force) => recordWatchProgress(detailPlayback.verifiedEntry!, ct, dur, force)}
+                onPlayNext={nextId => openFreeFilm(nextId, 0)}
+                onClose={() => setDetailPlayerOpen(false)}
+              />
+            </section>
+          )}
+
           {detailItem && (
             <div className="detailHeroGrid">
               {detailItem.poster_path && (
@@ -2387,22 +2517,18 @@ function App() {
               <div className="detailContent">
                 <span className={`detailStreamBadge ${
                   detailPlayback?.status === 'verified-playable'
-                    ? detailFreeMatch ? 'full' : 'short'
-                    : detailPlayback?.status === 'external-provider'
+                    ? detailPlayback.sourceCategory === 'embed'
                       ? 'external'
-                      : detailPlayback?.status === 'unavailable'
-                        ? 'unverified'
-                        : 'trailerOnly'
+                      : detailFreeMatch ? 'full' : 'short'
+                    : detailPlayback?.status === 'unavailable'
+                      ? 'unverified'
+                      : 'trailerOnly'
                 }`}>
-                  {detailPlayback?.status === 'verified-playable' && detailFreeMatch
-                    ? <><CheckCircle2 size={13} /> Verified Playable Full Feature · {detailFreeMatch.provider}</>
-                    : detailPlayback?.status === 'verified-playable' && detailShortMatch
-                      ? <><CheckCircle2 size={13} /> Verified Playable Open Short · {formatRuntime(detailShortMatch.runtimeSeconds)}</>
-                      : detailPlayback?.status === 'external-provider'
-                        ? <><ExternalLink size={13} /> Available via Authorized External Provider ({detailPrimaryProvider?.provider_name})</>
-                        : detailPlayback?.status === 'unavailable'
-                          ? <><AlertCircle size={13} /> Currently Unavailable · Source Unverified / Incomplete</>
-                          : <><FilmIcon size={13} /> Metadata &amp; Official Trailer Only</>}
+                  {detailPlayback?.status === 'verified-playable' && detailPlayback.verifiedEntry
+                    ? <><CheckCircle2 size={13} /> {detailPlayback.playbackTier} · {detailPlayback.verifiedEntry.provider} ({formatRuntime(detailPlayback.verifiedEntry.runtimeSeconds)})</>
+                    : detailPlayback?.status === 'unavailable'
+                      ? <><AlertCircle size={13} /> Currently Unavailable on Aurora · {detailPlayback.playbackTier}</>
+                      : <><FilmIcon size={13} /> Currently Unavailable on Aurora · {detailPlayback?.playbackTier || 'No playable source currently available'}</>}
                 </span>
                 <p className="eyebrow">
                   {isAnimeFilm(detailItem) ? 'Anime' : detail[1] === 'tv' ? 'TV Series' : 'Movie'} ·{' '}
@@ -2440,22 +2566,22 @@ function App() {
                   </p>
                 )}
                 <div className="detailActions">
-                  {detailFreeMatch ? (
-                    <button className="watchFullMovie" onClick={() => openFreeFilm(detailFreeMatch.id)}>
-                      <Play size={17} fill="currentColor" /> Play Now
+                  {detailPlayback?.playableInPlayer && detailPlayback.verifiedEntry ? (
+                    <button
+                      className="watchFullMovie"
+                      onClick={() => {
+                        trackAnalytics('play_start', detailPlayback.verifiedEntry!.id);
+                        setDetailPlayerOpen(true);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    >
+                      <Play size={17} fill="currentColor" /> {detailPlayerOpen ? 'Playing in Aurora' : 'Watch Now'}
                     </button>
-                  ) : detailShortMatch ? (
-                    <button className="watchFullMovie" onClick={() => openFreeFilm(detailShortMatch.id)}>
-                      <Play size={17} fill="currentColor" /> Play Now (Short)
-                    </button>
-                  ) : hasExternalProviders && detailPrimaryProviderUrl ? (
-                    <a className="watchFullMovie" href={detailPrimaryProviderUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none' }}>
-                      <ExternalLink size={16} /> Watch on {detailPrimaryProvider?.provider_name || 'Provider'}
-                    </a>
                   ) : (
-                    <button type="button" className="unavailableBtn" disabled title="No verified stream or authorized provider is listed in this region">
-                      Currently Unavailable
-                    </button>
+                    <div className="unavailableCallout" role="status">
+                      <AlertCircle size={15} />
+                      <span>Currently Unavailable on Aurora</span>
+                    </div>
                   )}
                   <button className="primary" onClick={() => toggleSaved(detailItem, detail[1])}>
                     <Heart size={17} fill={isDetailSaved ? 'currentColor' : 'none'} /> {isDetailSaved ? 'In My List' : 'Add to My List'}
@@ -2472,12 +2598,10 @@ function App() {
                 </div>
                 <p className="notice">
                   {detailFreeMatch
-                    ? `Verified full-length stream provided via ${detailFreeMatch.provider} (${detailFreeMatch.rightsLabel}).`
+                    ? `Verified full-length stream provided via ${detailFreeMatch.provider} (${detailFreeMatch.rightsLabel}). Plays directly inside Aurora.`
                     : detailShortMatch
-                      ? `Open-license short film provided via ${detailShortMatch.provider} (${detailShortMatch.rightsLabel}).`
-                      : hasExternalProviders
-                        ? 'Licensed full-length viewing is linked directly to authorized external providers below.'
-                        : 'Aurora only enables Play Now when a verified playable stream or authorized provider link exists.'}
+                      ? `Open-license short film provided via ${detailShortMatch.provider} (${detailShortMatch.rightsLabel}). Plays directly inside Aurora.`
+                      : 'Currently Unavailable on Aurora: no verified direct stream or authorized embeddable player is attached to this title yet. Administrators can attach or upload an authorized source in the Admin Console.'}
                 </p>
               </div>
             </div>
@@ -2486,7 +2610,7 @@ function App() {
           {detailItem && (
             <section className="detailSection">
               <div className="detailSectionHead">
-                <div><p className="eyebrow">PLAYBACK VERIFICATION</p><h2>Verified Playback Sources</h2></div>
+                <div><p className="eyebrow">PLAYBACK VERIFICATION</p><h2>Aurora In-Site Stream Sources</h2></div>
               </div>
               <div className="playbackSourcesGrid">
                 {(detailFreeMatch || detailShortMatch || detailLocalRecord) ? (
@@ -2494,32 +2618,24 @@ function App() {
                     ? (detailFreeMatch || detailShortMatch || detailLocalRecord)!.qualitySources!
                     : [{
                         label: (detailFreeMatch || detailShortMatch || detailLocalRecord)!.availableQualities[0] || 'Primary Stream',
-                        url: (detailFreeMatch || detailShortMatch || detailLocalRecord)!.videoUrl || ''
+                        url: (detailFreeMatch || detailShortMatch || detailLocalRecord)!.videoUrl || (detailFreeMatch || detailShortMatch || detailLocalRecord)!.embedUrl || ''
                       }]
                   ).map((variant: { label: string; url: string }, idx: number) => {
                     const targetRec = (detailFreeMatch || detailShortMatch || detailLocalRecord)!;
                     const verified = targetRec.sourceVerified && targetRec.completeness === 'complete';
                     return (
                       <article className={`playbackSourceCard ${verified ? 'verified' : ''}`} key={`${variant.url}-${idx}`}>
-                        <small>{detectStreamFormatLabel(variant.url, targetRec.playerType)} · {verified ? 'Verified Playable' : 'Unverified Archive'}</small>
+                        <small>{detectStreamFormatLabel(variant.url, targetRec.playerType)} · {verified ? 'Verified In-Site Source' : 'Unverified / Incomplete Archive'}</small>
                         <strong>{variant.label}</strong>
                         <span>{targetRec.provider} · {targetRec.rightsLabel}</span>
                         {targetRec.streamCodec && <span>Codec: {targetRec.streamCodec}</span>}
                       </article>
                     );
                   })
-                ) : hasExternalProviders ? (
-                  detailProviderOffers.slice(0, 6).map((offer, idx) => (
-                    <article className="playbackSourceCard verified" key={`${offer.provider_id}-${idx}`}>
-                      <small>Authorized External · {offer.monetization || 'stream'}</small>
-                      <strong>{offer.provider_name}</strong>
-                      <span>Verified {watchProviders?.region || providerRegion} regional offer via TMDB Watch Providers.</span>
-                    </article>
-                  ))
                 ) : (
                   <article className="playbackSourceCard">
-                    <small>Status · {detailPlayback?.label || 'Metadata Only'}</small>
-                    <strong>No Direct Verified Stream Listed</strong>
+                    <small>Status · {detailPlayback?.playbackTier || 'No playable source currently available'}</small>
+                    <strong>Currently Unavailable on Aurora</strong>
                     <span>{detailPlayback?.reason || 'Only TMDB metadata and promotional trailers are currently available.'}</span>
                   </article>
                 )}
@@ -2574,12 +2690,12 @@ function App() {
             <div className="detailSectionHead">
               <div>
                 <p className="eyebrow">
-                  LEGAL STREAMING PLATFORMS · {watchProviders ? watchProviders.region : providerRegion}
+                  REGIONAL CATALOG METADATA · {watchProviders ? watchProviders.region : providerRegion}
                   {watchProviders && watchProviders.requestedRegion !== watchProviders.region
                     ? ` (Fallback from ${watchProviders.requestedRegion})`
                     : ''}
                 </p>
-                <h2>Where to Watch Legally</h2>
+                <h2>Regional Availability Information</h2>
               </div>
               <div className="filterRightGroup">
                 <select
@@ -2591,38 +2707,21 @@ function App() {
                   <option value="EG">Egypt (EG)</option>
                   <option value="US">United States (US)</option>
                 </select>
-                {watchProviders?.link && (
-                  <a className="archiveSource" href={watchProviders.link} target="_blank" rel="noopener noreferrer">
-                    All Official Offers ↗
-                  </a>
-                )}
               </div>
             </div>
 
             {watchProvidersLoading ? (
-              <p className="muted">Checking legal watch providers for {providerRegion}…</p>
+              <p className="muted">Checking regional catalog metadata for {providerRegion}…</p>
             ) : hasExternalProviders && watchProviders ? (
               <>
                 <div className="providerGroups">
                   {(watchProviders.free.length > 0 || watchProviders.ads.length > 0) && (
                     <div className="providerGroup">
-                      <small>Watch Free</small>
+                      <small>Ad-Supported / Free</small>
                       <div className="providerList">
                         {[...watchProviders.free, ...watchProviders.ads].map(p => {
-                          const targetHref = p.watch_url || watchProviders.link;
-                          const labelSuffix = p.monetization === 'ads' ? ' (Free w/ Ads)' : '';
-                          return targetHref ? (
-                            <a
-                              className="providerChip providerChipLink"
-                              key={`${p.monetization}-${p.provider_id}`}
-                              href={targetHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
-                              <span>{p.provider_name}{labelSuffix}</span>
-                            </a>
-                          ) : (
+                          const labelSuffix = p.monetization === 'ads' ? ' (Ads)' : '';
+                          return (
                             <span className="providerChip" key={`${p.monetization}-${p.provider_id}`}>
                               {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
                               <span>{p.provider_name}{labelSuffix}</span>
@@ -2636,26 +2735,12 @@ function App() {
                     <div className="providerGroup">
                       <small>Subscription</small>
                       <div className="providerList">
-                        {watchProviders.flatrate.map(p => {
-                          const targetHref = p.watch_url || watchProviders.link;
-                          return targetHref ? (
-                            <a
-                              className="providerChip providerChipLink"
-                              key={`flat-${p.provider_id}`}
-                              href={targetHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
-                              <span>{p.provider_name}</span>
-                            </a>
-                          ) : (
-                            <span className="providerChip" key={`flat-${p.provider_id}`}>
-                              {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
-                              <span>{p.provider_name}</span>
-                            </span>
-                          );
-                        })}
+                        {watchProviders.flatrate.map(p => (
+                          <span className="providerChip" key={`flat-${p.provider_id}`}>
+                            {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
+                            <span>{p.provider_name}</span>
+                          </span>
+                        ))}
                       </div>
                     </div>
                   )}
@@ -2664,20 +2749,8 @@ function App() {
                       <small>Rent</small>
                       <div className="providerList">
                         {watchProviders.rent.map(p => {
-                          const targetHref = p.watch_url || watchProviders.link;
                           const priceLabel = typeof p.price === 'number' ? ` · $${p.price.toFixed(2)}` : '';
-                          return targetHref ? (
-                            <a
-                              className="providerChip providerChipLink"
-                              key={`rent-${p.provider_id}`}
-                              href={targetHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
-                              <span>{p.provider_name}{priceLabel}</span>
-                            </a>
-                          ) : (
+                          return (
                             <span className="providerChip" key={`rent-${p.provider_id}`}>
                               {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
                               <span>{p.provider_name}{priceLabel}</span>
@@ -2692,20 +2765,8 @@ function App() {
                       <small>Buy</small>
                       <div className="providerList">
                         {watchProviders.buy.map(p => {
-                          const targetHref = p.watch_url || watchProviders.link;
                           const priceLabel = typeof p.price === 'number' ? ` · $${p.price.toFixed(2)}` : '';
-                          return targetHref ? (
-                            <a
-                              className="providerChip providerChipLink"
-                              key={`buy-${p.provider_id}`}
-                              href={targetHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
-                              <span>{p.provider_name}{priceLabel}</span>
-                            </a>
-                          ) : (
+                          return (
                             <span className="providerChip" key={`buy-${p.provider_id}`}>
                               {p.logo_path && <img src={img(p.logo_path, 'w92')} alt={p.provider_name} />}
                               <span>{p.provider_name}{priceLabel}</span>
@@ -2717,13 +2778,12 @@ function App() {
                   )}
                 </div>
                 <p className="providerNote">
-                  Official legal streaming, rental, and purchase availability powered by TMDB &amp; JustWatch
-                  {watchProviders.watchmodeEnriched ? ' + Watchmode direct links' : ''}.
+                  Regional licensing metadata provided by TMDB &amp; JustWatch{watchProviders.watchmodeEnriched ? ' + Watchmode' : ''} for reference only. Aurora never redirects playback away from the site.
                 </p>
               </>
             ) : (
               <p className="muted">
-                No legal streaming, rental, or purchase offers are currently listed for {providerRegion}. Try switching regions above or check the official trailer below.
+                No regional provider listings are recorded for {providerRegion}. Try switching regions above or watch the official trailer below.
               </p>
             )}
           </section>
@@ -3033,6 +3093,7 @@ function App() {
                 savedCompleted={selectedProgress?.completed || false}
                 autoResumeSeconds={autoResumeSeconds}
                 initialPlaybackRate={preferredPlaybackSpeed}
+                initialSubtitleLang={preferredSubtitleLang}
                 onPreferencesChange={updateUserPreferences}
                 onConsumeAutoResume={() => setAutoResumeSeconds(null)}
                 onProgress={(ct, dur, force) => recordWatchProgress(selectedFreeFilm, ct, dur, force)}
@@ -3601,27 +3662,17 @@ function App() {
                 </div>
                 <p>{hero?.overview || heroFallbackFree?.description || 'Discover stories that stay with you. Stream curated public-domain features and open cinema.'}</p>
                 <div className="heroBtns">
-                  {heroClassification?.status === 'verified-playable' && heroClassification.verifiedEntry ? (
+                  {heroClassification?.playableInPlayer && heroClassification.verifiedEntry ? (
                     <button className="watchFullMovie" onClick={() => openFreeFilm(heroClassification.verifiedEntry!.id)}>
-                      <Play size={17} fill="currentColor" /> Play Now
+                      <Play size={17} fill="currentColor" /> Watch Now
                     </button>
-                  ) : heroClassification?.status === 'external-provider' && heroPrimaryOfferUrl ? (
-                    <a
-                      className="watchFullMovie"
-                      href={heroPrimaryOfferUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ textDecoration: 'none' }}
-                    >
-                      <ExternalLink size={16} /> Watch on {heroPrimaryOffer?.provider_name || 'Provider'}
-                    </a>
                   ) : hero ? (
                     <button className="primary" onClick={() => go(`/${hero.media_type === 'tv' ? 'tv' : 'movie'}/${hero.id}`)}>
                       <Play size={17} fill="currentColor" /> More Info &amp; Trailer
                     </button>
                   ) : heroFallbackFree ? (
                     <button className="watchFullMovie" onClick={() => openFreeFilm(heroFallbackFree.id)}>
-                      <Play size={17} fill="currentColor" /> Play Now
+                      <Play size={17} fill="currentColor" /> Watch Now
                     </button>
                   ) : (
                     <button className="primary" onClick={() => go('/free-films')}>
@@ -3785,7 +3836,7 @@ function App() {
           <button onClick={() => go('/admin')}>Admin</button>
         </div>
         <small>
-          This product uses the TMDB API and is not endorsed or certified by TMDB. Aurora does not host or download copyrighted media. Direct playback is enabled only for verified rights-documented sources, and licensed titles link only to authorized legal providers.
+          This product uses the TMDB API and is not endorsed or certified by TMDB. Aurora does not host or download unauthorized media. In-site playback is enabled only for verified rights-documented sources; regional provider data is shown for information only and never redirects playback off-site.
         </small>
       </footer>
 

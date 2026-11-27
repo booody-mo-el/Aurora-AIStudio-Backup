@@ -3,12 +3,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  discoverAuthorizedMovieSources,
+  inspectLicenseCompatibility,
+  normalizeDiscoveryTitle
+} from './discovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const port = 3000;
 const token = (process.env.TMDB_API_READ_ACCESS_TOKEN || '').trim().replace(/^Bearer\s+/i, '');
 const watchmodeApiKey = (process.env.WATCHMODE_API_KEY || '').trim();
+const bunnyLibraryId = (process.env.BUNNY_STREAM_LIBRARY_ID || '').trim();
+const bunnyApiKey = (process.env.BUNNY_STREAM_API_KEY || '').trim();
+const bunnyCdnHostname = (process.env.BUNNY_STREAM_CDN_HOSTNAME || '')
+  .trim()
+  .replace(/^https?:\/\//i, '')
+  .replace(/\/+$/, '')
+  .toLowerCase();
+const bunnyHostingConfigured = Boolean(bunnyLibraryId && bunnyApiKey && bunnyCdnHostname);
 
 function normalizeSupabaseUrl(raw: string | undefined): string {
   const value = (raw || '').trim();
@@ -240,7 +253,10 @@ function isAllowedMediaHost(rawUrl: string): boolean {
       host === 'tile.loc.gov' ||
       host === 'test-streams.mux.dev' ||
       host === 'download.blender.org' ||
-      host === 'upload.wikimedia.org'
+      host === 'upload.wikimedia.org' ||
+      host.endsWith('.b-cdn.net') ||
+      host === 'iframe.mediadelivery.net' ||
+      (Boolean(bunnyCdnHostname) && host === bunnyCdnHostname)
     );
   } catch {
     return false;
@@ -282,6 +298,11 @@ function checkReportRateLimit(ip: string): boolean {
 type AdminCuratedSource = {
   id: string;
   tmdbId?: number;
+  linkedSourceId?: string;
+  hostedAssetId?: string;
+  hostedProvider?: 'bunny-stream';
+  hostedVideoGuid?: string;
+  hostedStatus?: 'queued' | 'uploading' | 'processing' | 'encoding' | 'ready' | 'failed';
   title: string;
   year: number;
   description: string;
@@ -301,10 +322,50 @@ type AdminCuratedSource = {
   sourceVerified?: boolean;
   contentType: 'feature' | 'short';
   posterPath?: string;
+  backdropPath?: string;
+  language?: string;
+  genres?: string[];
+  licenseCompatibility?: 'verified-open' | 'requires-review' | 'incompatible';
   subtitles?: { label: string; lang: string; url: string }[];
   featured?: boolean;
   active: boolean;
+  addedAt?: string;
   updatedAt: string;
+};
+
+type HostedVideoAsset = {
+  id: string;
+  provider: 'bunny-stream';
+  videoGuid: string;
+  title: string;
+  tmdbId?: number;
+  linkedSourceId?: string;
+  status: 'queued' | 'uploading' | 'processing' | 'encoding' | 'ready' | 'failed';
+  encodeProgress: number;
+  hlsUrl?: string;
+  embedUrl?: string;
+  runtimeSeconds?: number;
+  rightsConfirmed: boolean;
+  rightsLabel: string;
+  rightsUrl: string;
+  rightsNote: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type SourceRuntimeStatus = {
+  sourceId: string;
+  url: string;
+  urlCheckOk?: boolean;
+  urlCheckAt?: string;
+  urlCheckFormat?: string;
+  urlCheckError?: string;
+  browserPlaybackOk?: boolean;
+  browserPlaybackAt?: string;
+  browserPlaybackError?: string;
 };
 
 type ContentReportRecord = {
@@ -333,12 +394,16 @@ type AnalyticsCounters = {
 
 type StoreSnapshot = {
   adminSources: AdminCuratedSource[];
+  hostedVideos: HostedVideoAsset[];
+  sourceRuntimeChecks: Record<string, SourceRuntimeStatus>;
   contentReports: ContentReportRecord[];
   featuredConfig: FeaturedConfig;
   analyticsCounters: AnalyticsCounters;
 };
 
 let adminSources: AdminCuratedSource[] = [];
+let hostedVideos: HostedVideoAsset[] = [];
+let sourceRuntimeChecks: Record<string, SourceRuntimeStatus> = {};
 let contentReports: ContentReportRecord[] = [];
 let featuredConfig: FeaturedConfig = {
   heroTmdbIds: [],
@@ -360,6 +425,10 @@ function loadStoreFromDisk() {
     const raw = fs.readFileSync(dataFilePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreSnapshot>;
     if (Array.isArray(parsed.adminSources)) adminSources = parsed.adminSources;
+    if (Array.isArray(parsed.hostedVideos)) hostedVideos = parsed.hostedVideos;
+    if (parsed.sourceRuntimeChecks && typeof parsed.sourceRuntimeChecks === 'object') {
+      sourceRuntimeChecks = parsed.sourceRuntimeChecks;
+    }
     if (Array.isArray(parsed.contentReports)) contentReports = parsed.contentReports;
     if (parsed.featuredConfig && typeof parsed.featuredConfig === 'object') {
       featuredConfig = {
@@ -391,6 +460,8 @@ function saveStoreToDisk() {
     const tmpPath = `${dataFilePath}.tmp`;
     const snapshot: StoreSnapshot = {
       adminSources,
+      hostedVideos,
+      sourceRuntimeChecks,
       contentReports,
       featuredConfig,
       analyticsCounters
@@ -529,7 +600,7 @@ async function syncSourceToSupabase(record: AdminCuratedSource) {
         fallback_urls: record.fallbackUrls ?? [],
         quality_sources: record.qualitySources ?? [],
         completeness: record.completeness ?? 'complete',
-        source_verified: true,
+        source_verified: record.sourceVerified !== false,
         featured: Boolean(record.featured),
         active: record.active,
         updated_at: record.updatedAt
@@ -626,7 +697,6 @@ const streamVerifyCache = new Map<string, { expires: number; body: any }>();
 app.disable('x-powered-by');
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   next();
@@ -639,6 +709,7 @@ app.get('/api/health', (_req, res) =>
     tmdbConfigured: Boolean(token),
     watchmodeConfigured: Boolean(watchmodeApiKey),
     supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
+    bunnyHostingConfigured,
     persistenceMode: supabaseUrl && supabaseServiceRoleKey && supabaseTablesReady ? 'supabase+disk' : 'disk'
   })
 );
@@ -653,8 +724,47 @@ app.get('/api/config', (_req, res) =>
 app.get('/api/sources', (_req, res) => {
   res.json({
     sources: adminSources.filter(s => s.active),
-    featuredConfig
+    featuredConfig,
+    hostingReady: bunnyHostingConfigured,
+    sourceRuntimeChecks
   });
+});
+
+app.post('/api/analytics/playback-status', (req, res) => {
+  const sourceId = typeof req.body?.sourceId === 'string' ? req.body.sourceId.trim().slice(0, 120) : '';
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 500) : '';
+  const event = req.body?.event === 'browser-playback' ? 'browser-playback' : 'url-check';
+  const ok = Boolean(req.body?.ok);
+  const format = typeof req.body?.format === 'string' ? req.body.format.trim().slice(0, 24) : undefined;
+  const errText = typeof req.body?.error === 'string' ? req.body.error.trim().slice(0, 240) : undefined;
+  if (!sourceId || !url || !isSafeHttpUrl(url)) {
+    res.status(400).json({ error: 'Valid sourceId and url are required' });
+    return;
+  }
+  const existing = sourceRuntimeChecks[sourceId] || { sourceId, url };
+  const nowIso = new Date().toISOString();
+  if (event === 'browser-playback') {
+    sourceRuntimeChecks[sourceId] = {
+      ...existing,
+      sourceId,
+      url,
+      browserPlaybackOk: ok,
+      browserPlaybackAt: nowIso,
+      browserPlaybackError: ok ? undefined : errText || 'Playback failed in browser'
+    };
+  } else {
+    sourceRuntimeChecks[sourceId] = {
+      ...existing,
+      sourceId,
+      url,
+      urlCheckOk: ok,
+      urlCheckAt: nowIso,
+      urlCheckFormat: format,
+      urlCheckError: ok ? undefined : errText || 'URL verification failed'
+    };
+  }
+  saveStoreToDisk();
+  res.json({ ok: true, status: sourceRuntimeChecks[sourceId] });
 });
 
 app.post('/api/analytics/event', (req, res) => {
@@ -853,6 +963,9 @@ app.post('/api/admin/login', async (req, res) => {
 });
 
 app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const failedChecksCount = Object.values(sourceRuntimeChecks).filter(
+    s => s.urlCheckOk === false || s.browserPlaybackOk === false
+  ).length;
   res.json({
     analytics: analyticsCounters,
     customSourcesCount: adminSources.length,
@@ -860,6 +973,10 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     disabledBuiltinCount: featuredConfig.disabledSourceIds.length,
     openReportsCount: contentReports.filter(r => r.status === 'open').length,
     totalReportsCount: contentReports.length,
+    hostedVideosCount: hostedVideos.length,
+    readyHostedVideosCount: hostedVideos.filter(v => v.status === 'ready').length,
+    failedSourcesCount: failedChecksCount,
+    sourceRuntimeChecks,
     featuredConfig,
     configHealth: {
       adminPasscodeConfigured: Boolean(envAdminPasscode),
@@ -870,6 +987,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
       adminSessionSecretStrong: envAdminSessionSecret.length >= 32,
       tmdbConfigured: Boolean(token),
       watchmodeConfigured: Boolean(watchmodeApiKey),
+      bunnyStreamConfigured: bunnyHostingConfigured,
       supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
       supabaseServiceRoleConfigured: Boolean(supabaseUrl && supabaseServiceRoleKey),
       supabaseTablesReady,
@@ -879,7 +997,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
 });
 
 app.get('/api/admin/sources', requireAdmin, (_req, res) => {
-  res.json({ sources: adminSources, featuredConfig });
+  res.json({ sources: adminSources, featuredConfig, sourceRuntimeChecks });
 });
 
 app.post('/api/admin/sources', requireAdmin, async (req, res) => {
@@ -914,9 +1032,40 @@ app.post('/api/admin/sources', requireAdmin, async (req, res) => {
       ? videoUrl
       : undefined;
 
+  const playerType: 'mp4' | 'hls' | 'embed' =
+    body.playerType === 'hls' ? 'hls' : body.playerType === 'embed' ? 'embed' : 'mp4';
+  const nowIso = new Date().toISOString();
+
+  // Enforce real stream/embed verification before marking any source verified-playable
+  let verifiedOk = false;
+  let probePayload: any = null;
+  if (body.sourceVerified !== false) {
+    const probe = playerType === 'embed'
+      ? await verifyEmbedTarget(embedUrl || videoUrl)
+      : await verifyMediaStream(videoUrl, true);
+    probePayload = probe.body;
+    verifiedOk = Boolean(probe.body.ok) && body.completeness !== 'incomplete';
+    sourceRuntimeChecks[id] = {
+      ...(sourceRuntimeChecks[id] || { sourceId: id, url: playerType === 'embed' ? (embedUrl || videoUrl) : videoUrl }),
+      sourceId: id,
+      url: playerType === 'embed' ? (embedUrl || videoUrl) : videoUrl,
+      urlCheckOk: Boolean(probe.body.ok),
+      urlCheckAt: nowIso,
+      urlCheckFormat: probe.body.format || 'unknown',
+      urlCheckError: probe.body.ok ? undefined : probe.body.error || 'Stream verification failed'
+    };
+  }
+
+  const licCheck = inspectLicenseCompatibility(body.rightsLabel, rightsUrl, body.rightsNote);
+
   const record: AdminCuratedSource = {
     id,
     tmdbId: Number.isInteger(Number(body.tmdbId)) && Number(body.tmdbId) > 0 ? Number(body.tmdbId) : undefined,
+    linkedSourceId: typeof body.linkedSourceId === 'string' && body.linkedSourceId.trim() ? body.linkedSourceId.trim() : undefined,
+    hostedAssetId: typeof body.hostedAssetId === 'string' && body.hostedAssetId.trim() ? body.hostedAssetId.trim() : undefined,
+    hostedProvider: body.hostedProvider === 'bunny-stream' ? 'bunny-stream' : undefined,
+    hostedVideoGuid: typeof body.hostedVideoGuid === 'string' && body.hostedVideoGuid.trim() ? body.hostedVideoGuid.trim() : undefined,
+    hostedStatus: body.hostedStatus,
     title: titleVal,
     year,
     description: typeof body.description === 'string' && body.description.trim() ? body.description.trim() : `${titleVal} (${year})`,
@@ -925,31 +1074,39 @@ app.post('/api/admin/sources', requireAdmin, async (req, res) => {
     embedUrl,
     fallbackUrls,
     qualitySources,
-    playerType: body.playerType === 'hls' ? 'hls' : body.playerType === 'embed' ? 'embed' : 'mp4',
+    playerType,
     provider: typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : 'Internet Archive',
-    rightsLabel: typeof body.rightsLabel === 'string' && body.rightsLabel.trim() ? body.rightsLabel.trim() : 'Public Domain / Open License',
+    rightsLabel: typeof body.rightsLabel === 'string' && body.rightsLabel.trim() ? body.rightsLabel.trim() : licCheck.normalizedLabel,
     rightsUrl,
     rightsNote: typeof body.rightsNote === 'string' && body.rightsNote.trim() ? body.rightsNote.trim() : 'Verified by Aurora administrator.',
     attribution: typeof body.attribution === 'string' && body.attribution.trim() ? body.attribution.trim() : `${titleVal} (${year})`,
     runtimeSeconds: Math.round(runtimeSeconds),
     completeness: body.completeness === 'incomplete' ? 'incomplete' : 'complete',
+    sourceVerified: verifiedOk,
     contentType: body.contentType === 'short' ? 'short' : 'feature',
     posterPath: sanitizePosterPath(body.posterPath),
+    backdropPath: sanitizePosterPath(body.backdropPath),
+    language: typeof body.language === 'string' && body.language.trim() ? body.language.trim().slice(0, 12) : undefined,
+    genres: Array.isArray(body.genres)
+      ? body.genres.filter((g: unknown): g is string => typeof g === 'string' && g.trim().length > 0).slice(0, 4)
+      : undefined,
+    licenseCompatibility: licCheck.compatible ? 'verified-open' : licCheck.status === 'incompatible' ? 'incompatible' : 'requires-review',
     subtitles: Array.isArray(body.subtitles)
       ? body.subtitles.filter((s: any) => s?.label && s?.lang && isAllowedMediaHost(s?.url))
       : [],
     featured: Boolean(body.featured),
     active: body.active !== false,
-    updatedAt: new Date().toISOString()
+    addedAt: nowIso,
+    updatedAt: nowIso
   };
 
   const existingIdx = adminSources.findIndex(s => s.id === id);
-  if (existingIdx >= 0) adminSources[existingIdx] = record;
+  if (existingIdx >= 0) adminSources[existingIdx] = { ...record, addedAt: adminSources[existingIdx].addedAt || nowIso };
   else adminSources.unshift(record);
 
   saveStoreToDisk();
   await syncSourceToSupabase(record);
-  res.status(201).json({ ok: true, source: record });
+  res.status(201).json({ ok: true, source: record, probe: probePayload });
 });
 
 app.put('/api/admin/sources/:id', requireAdmin, async (req, res) => {
@@ -960,12 +1117,20 @@ app.put('/api/admin/sources/:id', requireAdmin, async (req, res) => {
   }
   const current = adminSources[idx];
   const body = req.body || {};
-  if (body.videoUrl && !isAllowedMediaHost(body.videoUrl)) {
+  if (typeof body.videoUrl === 'string' && body.videoUrl.trim() && !isAllowedMediaHost(body.videoUrl.trim())) {
     res.status(400).json({ error: 'videoUrl must be an HTTPS URL on an allowlisted media host' });
     return;
   }
-  if (body.embedUrl && !isAllowedMediaHost(body.embedUrl)) {
+  if (typeof body.embedUrl === 'string' && body.embedUrl.trim() && !isAllowedMediaHost(body.embedUrl.trim())) {
     res.status(400).json({ error: 'embedUrl must be an HTTPS URL on an allowlisted host' });
+    return;
+  }
+  if (typeof body.itemUrl === 'string' && body.itemUrl.trim() && !isSafeHttpUrl(body.itemUrl.trim())) {
+    res.status(400).json({ error: 'itemUrl must be a valid HTTP/HTTPS URL' });
+    return;
+  }
+  if (typeof body.rightsUrl === 'string' && body.rightsUrl.trim() && !isSafeHttpUrl(body.rightsUrl.trim())) {
+    res.status(400).json({ error: 'rightsUrl must be a valid HTTP/HTTPS URL' });
     return;
   }
   const nextFallbackUrls = Array.isArray(body.fallbackUrls)
@@ -974,17 +1139,88 @@ app.put('/api/admin/sources/:id', requireAdmin, async (req, res) => {
         .map((u: string) => u.trim())
         .filter((u: string) => isAllowedMediaHost(u))
     : current.fallbackUrls;
+  const nextQualitySources = Array.isArray(body.qualitySources)
+    ? body.qualitySources.filter((q: any) => typeof q?.label === 'string' && q.label.trim() && isAllowedMediaHost(q?.url))
+    : current.qualitySources;
+  const nextSubtitles = Array.isArray(body.subtitles)
+    ? body.subtitles.filter((s: any) => s?.label && s?.lang && isAllowedMediaHost(s?.url))
+    : current.subtitles;
+  const nextYear = body.year !== undefined ? Number(body.year) : current.year;
+  const nextRuntime = body.runtimeSeconds !== undefined ? Number(body.runtimeSeconds) : current.runtimeSeconds;
+
+  const nextVideoUrl = typeof body.videoUrl === 'string' && body.videoUrl.trim() ? body.videoUrl.trim() : current.videoUrl;
+  const nextEmbedUrl = typeof body.embedUrl === 'string'
+    ? (body.embedUrl.trim() || undefined)
+    : current.embedUrl;
+  const nextPlayerType = body.playerType === 'hls' || body.playerType === 'mp4' || body.playerType === 'embed' ? body.playerType : current.playerType;
+  const nextCompleteness = body.completeness === 'incomplete' ? 'incomplete' : body.completeness === 'complete' ? 'complete' : current.completeness;
+  const nextRightsUrl = typeof body.rightsUrl === 'string' && body.rightsUrl.trim() ? body.rightsUrl.trim() : current.rightsUrl;
+  const nextRightsLabel = typeof body.rightsLabel === 'string' && body.rightsLabel.trim() ? body.rightsLabel.trim() : current.rightsLabel;
+  const nextRightsNote = typeof body.rightsNote === 'string' && body.rightsNote.trim() ? body.rightsNote.trim() : current.rightsNote;
+  const licCheck = inspectLicenseCompatibility(nextRightsLabel, nextRightsUrl, nextRightsNote);
+
+  let nextSourceVerified = typeof body.sourceVerified === 'boolean' ? body.sourceVerified : current.sourceVerified;
+  const streamChanged =
+    (typeof body.videoUrl === 'string' && body.videoUrl.trim() !== current.videoUrl) ||
+    (typeof body.embedUrl === 'string' && body.embedUrl.trim() !== (current.embedUrl || '')) ||
+    (body.playerType !== undefined && nextPlayerType !== current.playerType) ||
+    body.sourceVerified === true;
+
+  const nowIso = new Date().toISOString();
+  if (nextSourceVerified && streamChanged) {
+    const targetUrl = nextPlayerType === 'embed' ? (nextEmbedUrl || nextVideoUrl) : nextVideoUrl;
+    const probe = nextPlayerType === 'embed'
+      ? await verifyEmbedTarget(targetUrl)
+      : await verifyMediaStream(targetUrl, true);
+    nextSourceVerified = Boolean(probe.body.ok) && nextCompleteness !== 'incomplete';
+    sourceRuntimeChecks[current.id] = {
+      ...(sourceRuntimeChecks[current.id] || { sourceId: current.id, url: targetUrl }),
+      sourceId: current.id,
+      url: targetUrl,
+      urlCheckOk: Boolean(probe.body.ok),
+      urlCheckAt: nowIso,
+      urlCheckFormat: probe.body.format || 'unknown',
+      urlCheckError: probe.body.ok ? undefined : probe.body.error || 'Stream verification failed'
+    };
+  }
 
   adminSources[idx] = {
     ...current,
     title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : current.title,
+    year: Number.isInteger(nextYear) && nextYear >= 1888 ? nextYear : current.year,
+    tmdbId: body.tmdbId === null || body.tmdbId === ''
+      ? undefined
+      : Number.isInteger(Number(body.tmdbId)) && Number(body.tmdbId) > 0
+        ? Number(body.tmdbId)
+        : current.tmdbId,
+    linkedSourceId: typeof body.linkedSourceId === 'string'
+      ? (body.linkedSourceId.trim() || undefined)
+      : current.linkedSourceId,
+    description: typeof body.description === 'string' && body.description.trim() ? body.description.trim() : current.description,
+    provider: typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : current.provider,
+    itemUrl: typeof body.itemUrl === 'string' && body.itemUrl.trim() ? body.itemUrl.trim() : current.itemUrl,
+    rightsLabel: nextRightsLabel,
+    rightsUrl: nextRightsUrl,
+    rightsNote: nextRightsNote,
+    runtimeSeconds: Number.isFinite(nextRuntime) && nextRuntime > 0 ? Math.round(nextRuntime) : current.runtimeSeconds,
+    completeness: nextCompleteness,
+    contentType: body.contentType === 'short' ? 'short' : body.contentType === 'feature' ? 'feature' : current.contentType,
+    sourceVerified: nextSourceVerified,
     active: typeof body.active === 'boolean' ? body.active : current.active,
     featured: typeof body.featured === 'boolean' ? body.featured : current.featured,
-    videoUrl: typeof body.videoUrl === 'string' && body.videoUrl.trim() ? body.videoUrl.trim() : current.videoUrl,
-    embedUrl: typeof body.embedUrl === 'string' && body.embedUrl.trim() ? body.embedUrl.trim() : current.embedUrl,
-    playerType: body.playerType === 'hls' || body.playerType === 'mp4' || body.playerType === 'embed' ? body.playerType : current.playerType,
+    videoUrl: nextVideoUrl,
+    embedUrl: nextEmbedUrl,
+    playerType: nextPlayerType,
     fallbackUrls: nextFallbackUrls,
-    updatedAt: new Date().toISOString()
+    qualitySources: nextQualitySources,
+    subtitles: nextSubtitles,
+    backdropPath: body.backdropPath !== undefined ? sanitizePosterPath(body.backdropPath) : current.backdropPath,
+    language: typeof body.language === 'string' && body.language.trim() ? body.language.trim().slice(0, 12) : current.language,
+    genres: Array.isArray(body.genres)
+      ? body.genres.filter((g: unknown): g is string => typeof g === 'string' && g.trim().length > 0).slice(0, 4)
+      : current.genres,
+    licenseCompatibility: licCheck.compatible ? 'verified-open' : licCheck.status === 'incompatible' ? 'incompatible' : 'requires-review',
+    updatedAt: nowIso
   };
   saveStoreToDisk();
   await syncSourceToSupabase(adminSources[idx]);
@@ -1001,6 +1237,224 @@ app.delete('/api/admin/sources/:id', requireAdmin, async (req, res) => {
   saveStoreToDisk();
   await deleteSourceFromSupabase(removed.id);
   res.json({ ok: true });
+});
+
+// Phase 2 & 3: Automatic legal open-source discovery & verified catalog import
+app.post('/api/admin/discover', requireAdmin, async (req, res) => {
+  const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  const year = req.body?.year !== undefined && req.body?.year !== '' ? Number(req.body.year) : undefined;
+  const limit = req.body?.limit !== undefined ? Number(req.body.limit) : 8;
+  if (!query || query.length < 2) {
+    res.status(400).json({ error: 'Provide a movie title query (min 2 characters).' });
+    return;
+  }
+
+  const discovery = await discoverAuthorizedMovieSources(
+    {
+      query,
+      year: Number.isInteger(year) && (year as number) >= 1888 ? year : undefined,
+      limit: Number.isFinite(limit) ? limit : 8
+    },
+    {
+      isAllowedMediaHost,
+      isDirectoryDomain,
+      verifyMediaStream,
+      verifyEmbedTarget
+    }
+  );
+
+  // Optionally enrich candidates with TMDB metadata/poster when TMDB key is configured
+  let tmdbMatch: {
+    tmdbId: number;
+    title: string;
+    year?: number;
+    posterPath?: string;
+    backdropPath?: string;
+    language?: string;
+    overview?: string;
+  } | undefined;
+
+  if (token) {
+    try {
+      const tmdbUrl = new URL('https://api.themoviedb.org/3/search/movie');
+      tmdbUrl.searchParams.set('query', query);
+      tmdbUrl.searchParams.set('include_adult', 'false');
+      if (Number.isInteger(year) && (year as number) >= 1888) {
+        tmdbUrl.searchParams.set('year', String(year));
+      }
+      const tmdbRes = await fetch(tmdbUrl, {
+        headers: { Authorization: `Bearer ${token}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(6000)
+      });
+      if (tmdbRes.ok) {
+        const tmdbData = (await tmdbRes.json()) as { results?: any[] };
+        const best = (tmdbData.results || []).find(r => {
+          const rYear = Number(String(r.release_date || '').slice(0, 4));
+          return !year || !rYear || Math.abs(rYear - year) <= 2;
+        }) || (tmdbData.results || [])[0];
+        if (best?.id) {
+          const bestYear = Number(String(best.release_date || '').slice(0, 4));
+          tmdbMatch = {
+            tmdbId: Number(best.id),
+            title: String(best.title || query),
+            year: Number.isInteger(bestYear) ? bestYear : undefined,
+            posterPath: sanitizePosterPath(best.poster_path),
+            backdropPath: sanitizePosterPath(best.backdrop_path),
+            language: typeof best.original_language === 'string' ? best.original_language : undefined,
+            overview: typeof best.overview === 'string' ? best.overview : undefined
+          };
+        }
+      }
+    } catch {}
+  }
+
+  res.json({ ok: true, ...discovery, tmdbMatch });
+});
+
+app.post('/api/admin/discover/import', requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const titleVal = typeof body.title === 'string' ? body.title.trim() : '';
+  const year = Number(body.year);
+  const videoUrl = typeof body.primaryUrl === 'string'
+    ? body.primaryUrl.trim()
+    : typeof body.videoUrl === 'string'
+      ? body.videoUrl.trim()
+      : '';
+  const embedUrlRaw = typeof body.embedUrl === 'string' ? body.embedUrl.trim() : '';
+  const itemUrl = typeof body.itemUrl === 'string' ? body.itemUrl.trim() : '';
+  const rightsUrl = typeof body.rightsUrl === 'string' ? body.rightsUrl.trim() : '';
+  const rightsLabel = typeof body.rightsLabel === 'string' ? body.rightsLabel.trim() : '';
+  const rightsNote = typeof body.rightsNote === 'string' ? body.rightsNote.trim() : '';
+  const playerType: 'mp4' | 'hls' | 'embed' =
+    body.playerType === 'hls' ? 'hls' : body.playerType === 'embed' ? 'embed' : 'mp4';
+  const targetStreamUrl = playerType === 'embed' ? (embedUrlRaw || videoUrl) : videoUrl;
+
+  if (!titleVal || !Number.isInteger(year) || year < 1888 || !isSafeHttpUrl(itemUrl) || !isAllowedMediaHost(targetStreamUrl) || isDirectoryDomain(targetStreamUrl)) {
+    res.status(400).json({
+      error: 'Valid title, year, source record URL, and allowlisted non-directory stream URL are required.'
+    });
+    return;
+  }
+
+  const lic = inspectLicenseCompatibility(rightsLabel, rightsUrl, rightsNote);
+  if (!lic.compatible) {
+    res.status(422).json({
+      error: `Source rejected by license policy: ${lic.reason}`,
+      license: lic
+    });
+    return;
+  }
+
+  // Mandatory fresh verification before any source can enter the playable catalog
+  const probe = playerType === 'embed'
+    ? await verifyEmbedTarget(targetStreamUrl)
+    : await verifyMediaStream(targetStreamUrl, true);
+  if (!probe.body.ok) {
+    res.status(422).json({
+      error: `Source rejected by live playback verification: ${probe.body.error || 'Stream probe failed.'}`,
+      probe: probe.body
+    });
+    return;
+  }
+
+  const parsedTmdbId = Number.isInteger(Number(body.tmdbId)) && Number(body.tmdbId) > 0 ? Number(body.tmdbId) : undefined;
+  const linkedSourceId = typeof body.linkedSourceId === 'string' && body.linkedSourceId.trim() ? body.linkedSourceId.trim() : undefined;
+  const normalizedTarget = normalizeDiscoveryTitle(titleVal);
+
+  const duplicateAdmin = adminSources.find(
+    s =>
+      (linkedSourceId && (s.id === linkedSourceId || s.linkedSourceId === linkedSourceId)) ||
+      (parsedTmdbId && s.tmdbId === parsedTmdbId) ||
+      (normalizeDiscoveryTitle(s.title) === normalizedTarget && s.year === year)
+  );
+
+  const slugBase = titleVal
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 44);
+  const recordId = duplicateAdmin?.id || linkedSourceId || `${slugBase || 'aurora-film'}-${year}`;
+  const nowIso = new Date().toISOString();
+
+  const fallbackUrls = Array.isArray(body.fallbackUrls)
+    ? body.fallbackUrls.filter((u: unknown): u is string => typeof u === 'string' && isAllowedMediaHost(u.trim()) && !isDirectoryDomain(u.trim()))
+    : [];
+  const qualitySources = Array.isArray(body.qualitySources)
+    ? body.qualitySources.filter((q: any) => typeof q?.label === 'string' && q.label.trim() && isAllowedMediaHost(q?.url) && !isDirectoryDomain(q.url))
+    : playerType !== 'embed'
+      ? [{ label: playerType === 'hls' ? 'Adaptive HLS' : 'Verified MP4', url: videoUrl }]
+      : [];
+  const subtitles = Array.isArray(body.subtitles)
+    ? body.subtitles.filter((s: any) => s?.label && s?.lang && isAllowedMediaHost(s?.url))
+    : [];
+  const runtimeSeconds = Number.isFinite(Number(body.runtimeSeconds)) && Number(body.runtimeSeconds) > 0
+    ? Math.round(Number(body.runtimeSeconds))
+    : 3600;
+
+  const record: AdminCuratedSource = {
+    id: recordId,
+    tmdbId: parsedTmdbId ?? duplicateAdmin?.tmdbId,
+    linkedSourceId: linkedSourceId ?? duplicateAdmin?.linkedSourceId,
+    title: titleVal,
+    year,
+    description: typeof body.description === 'string' && body.description.trim()
+      ? body.description.trim()
+      : `${titleVal} (${year}) via ${body.sourceRepository || 'Open Archive'}.`,
+    itemUrl,
+    videoUrl: targetStreamUrl,
+    embedUrl: embedUrlRaw && isAllowedMediaHost(embedUrlRaw) ? embedUrlRaw : duplicateAdmin?.embedUrl,
+    fallbackUrls: Array.from(new Set([...fallbackUrls, ...(duplicateAdmin?.fallbackUrls || [])])),
+    qualitySources,
+    playerType,
+    provider: typeof body.provider === 'string' && body.provider.trim()
+      ? body.provider.trim()
+      : typeof body.sourceRepository === 'string' && body.sourceRepository.trim()
+        ? body.sourceRepository.trim()
+        : 'Internet Archive',
+    rightsLabel: lic.normalizedLabel,
+    rightsUrl: lic.licenseUrl || rightsUrl,
+    rightsNote: rightsNote || lic.reason,
+    attribution: typeof body.attribution === 'string' && body.attribution.trim()
+      ? body.attribution.trim()
+      : `${titleVal} (${year}) · ${lic.normalizedLabel}`,
+    runtimeSeconds,
+    completeness: 'complete',
+    sourceVerified: true,
+    contentType: body.contentType === 'short' || runtimeSeconds < 40 * 60 ? 'short' : 'feature',
+    posterPath: sanitizePosterPath(body.posterPath) ?? duplicateAdmin?.posterPath,
+    backdropPath: sanitizePosterPath(body.backdropPath) ?? duplicateAdmin?.backdropPath,
+    language: typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'en',
+    genres: Array.isArray(body.genres)
+      ? body.genres.filter((g: unknown): g is string => typeof g === 'string' && g.trim().length > 0).slice(0, 4)
+      : duplicateAdmin?.genres,
+    licenseCompatibility: 'verified-open',
+    subtitles,
+    featured: Boolean(body.featured ?? duplicateAdmin?.featured),
+    active: true,
+    addedAt: duplicateAdmin?.addedAt || nowIso,
+    updatedAt: nowIso
+  };
+
+  sourceRuntimeChecks[record.id] = {
+    ...(sourceRuntimeChecks[record.id] || { sourceId: record.id, url: targetStreamUrl }),
+    sourceId: record.id,
+    url: targetStreamUrl,
+    urlCheckOk: true,
+    urlCheckAt: nowIso,
+    urlCheckFormat: probe.body.format || 'unknown',
+    urlCheckError: undefined
+  };
+
+  if (duplicateAdmin) {
+    const idx = adminSources.findIndex(s => s.id === duplicateAdmin.id);
+    if (idx >= 0) adminSources[idx] = record;
+  } else {
+    adminSources.unshift(record);
+  }
+
+  saveStoreToDisk();
+  await syncSourceToSupabase(record);
+  res.status(201).json({ ok: true, deduplicated: Boolean(duplicateAdmin), source: record, probe: probe.body });
 });
 
 app.get('/api/admin/featured', requireAdmin, (_req, res) => {
@@ -1042,6 +1496,439 @@ app.patch('/api/admin/reports/:id', requireAdmin, async (req, res) => {
   saveStoreToDisk();
   await updateReportInSupabase(report.id, status);
   res.json({ ok: true, report });
+});
+
+// Dedicated Video Hosting Service Integration (Bunny Stream)
+const VIDEO_HOSTING_COMPARISON = [
+  {
+    id: 'bunny-stream',
+    name: 'Bunny Stream',
+    selected: true,
+    storageCost: '$0.01 / GB / month',
+    bandwidthCost: '$0.005–$0.01 / GB CDN',
+    transcodingCost: 'Free (included up to 4K)',
+    hlsSupport: 'Native adaptive HLS (.m3u8) + MP4 fallback',
+    apiIntegration: 'Simple REST (Create Video + PUT Upload + Poll Status)',
+    management: 'Turnkey dashboard, 119+ edge PoPs, $0 monthly minimum'
+  },
+  {
+    id: 'cloudflare-stream',
+    name: 'Cloudflare Stream',
+    selected: false,
+    storageCost: '$5.00 / 1,000 min stored',
+    bandwidthCost: '$1.00 / 1,000 min delivered',
+    transcodingCost: 'Included in per-minute rate',
+    hlsSupport: 'Native HLS & DASH',
+    apiIntegration: 'REST direct creator upload URL + webhook',
+    management: 'Simple flat pricing; $5/month minimum'
+  },
+  {
+    id: 'mux',
+    name: 'Mux Video',
+    selected: false,
+    storageCost: '~$0.003 / min / month',
+    bandwidthCost: '~$0.00096 / min delivered',
+    transcodingCost: '~$0.015 / min encoded',
+    hlsSupport: 'Industry-leading adaptive HLS',
+    apiIntegration: 'Direct upload URL + Asset Playback ID',
+    management: 'Developer-first API; higher per-minute cost for long features'
+  }
+];
+
+function mapBunnyStatus(statusCode: number): HostedVideoAsset['status'] {
+  switch (statusCode) {
+    case 0:
+      return 'queued';
+    case 1:
+    case 2:
+      return 'processing';
+    case 3:
+      return 'encoding';
+    case 4:
+      return 'ready';
+    case 5:
+    case 6:
+      return 'failed';
+    default:
+      return 'processing';
+  }
+}
+
+async function linkHostedAssetToMovie(
+  asset: HostedVideoAsset,
+  opts: { tmdbId?: number; linkedSourceId?: string; year?: number; contentType?: 'feature' | 'short'; description?: string }
+): Promise<AdminCuratedSource | null> {
+  if (!asset.hlsUrl || !isAllowedMediaHost(asset.hlsUrl)) return null;
+  const targetTmdbId = opts.tmdbId ?? asset.tmdbId;
+  const targetLinkedSourceId = opts.linkedSourceId ?? asset.linkedSourceId;
+
+  const existingIdx = adminSources.findIndex(
+    s =>
+      s.hostedAssetId === asset.id ||
+      (targetLinkedSourceId && (s.id === targetLinkedSourceId || s.linkedSourceId === targetLinkedSourceId)) ||
+      (targetTmdbId && s.tmdbId === targetTmdbId)
+  );
+
+  const nowIso = new Date().toISOString();
+  if (existingIdx >= 0) {
+    const cur = adminSources[existingIdx];
+    const nextQualities = [
+      { label: 'Bunny Stream HLS (Adaptive)', url: asset.hlsUrl },
+      ...(cur.qualitySources || []).filter(q => q.url !== asset.hlsUrl)
+    ];
+    adminSources[existingIdx] = {
+      ...cur,
+      tmdbId: targetTmdbId ?? cur.tmdbId,
+      linkedSourceId: targetLinkedSourceId ?? cur.linkedSourceId,
+      hostedAssetId: asset.id,
+      hostedProvider: 'bunny-stream',
+      hostedVideoGuid: asset.videoGuid,
+      hostedStatus: asset.status,
+      videoUrl: cur.videoUrl || asset.hlsUrl,
+      embedUrl: cur.embedUrl || asset.embedUrl,
+      qualitySources: nextQualities,
+      fallbackUrls: Array.from(new Set([...(cur.fallbackUrls || []), asset.hlsUrl])),
+      runtimeSeconds: asset.runtimeSeconds && asset.runtimeSeconds > 0 ? asset.runtimeSeconds : cur.runtimeSeconds,
+      sourceVerified: true,
+      active: true,
+      updatedAt: nowIso
+    };
+    saveStoreToDisk();
+    await syncSourceToSupabase(adminSources[existingIdx]);
+    return adminSources[existingIdx];
+  }
+
+  const slugBase = (targetLinkedSourceId || asset.title || asset.videoGuid)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  const sourceId = targetLinkedSourceId || `bunny-${slugBase || asset.id}`;
+
+  const created: AdminCuratedSource = {
+    id: sourceId,
+    tmdbId: targetTmdbId,
+    linkedSourceId: targetLinkedSourceId,
+    hostedAssetId: asset.id,
+    hostedProvider: 'bunny-stream',
+    hostedVideoGuid: asset.videoGuid,
+    hostedStatus: asset.status,
+    title: asset.title,
+    year: opts.year && opts.year >= 1888 ? opts.year : new Date().getFullYear(),
+    description: opts.description?.trim() || `${asset.title} hosted on Aurora Bunny Stream (Adaptive HLS).`,
+    itemUrl: asset.rightsUrl,
+    videoUrl: asset.hlsUrl,
+    embedUrl: asset.embedUrl,
+    fallbackUrls: [],
+    qualitySources: [{ label: 'Bunny Stream HLS (Adaptive)', url: asset.hlsUrl }],
+    playerType: 'hls',
+    provider: 'Aurora Stream (Bunny CDN)',
+    rightsLabel: asset.rightsLabel,
+    rightsUrl: asset.rightsUrl,
+    rightsNote: asset.rightsNote,
+    attribution: `${asset.title} · Hosted & streamed securely via Aurora Bunny Stream`,
+    runtimeSeconds: asset.runtimeSeconds && asset.runtimeSeconds > 0 ? asset.runtimeSeconds : 5400,
+    completeness: 'complete',
+    sourceVerified: true,
+    contentType: opts.contentType === 'short' ? 'short' : 'feature',
+    featured: false,
+    active: true,
+    updatedAt: nowIso
+  };
+  adminSources.unshift(created);
+  saveStoreToDisk();
+  await syncSourceToSupabase(created);
+  return created;
+}
+
+app.get('/api/admin/hosting/status', requireAdmin, (_req, res) => {
+  const missingEnvVars: string[] = [];
+  if (!bunnyLibraryId) missingEnvVars.push('BUNNY_STREAM_LIBRARY_ID');
+  if (!bunnyApiKey) missingEnvVars.push('BUNNY_STREAM_API_KEY');
+  if (!bunnyCdnHostname) missingEnvVars.push('BUNNY_STREAM_CDN_HOSTNAME');
+  res.json({
+    ok: true,
+    selectedProvider: 'bunny-stream',
+    configured: bunnyHostingConfigured,
+    missingEnvVars,
+    cdnHostname: bunnyCdnHostname || null,
+    comparison: VIDEO_HOSTING_COMPARISON,
+    assets: hostedVideos
+  });
+});
+
+app.post('/api/admin/hosting/videos', requireAdmin, async (req, res) => {
+  const missingEnvVars: string[] = [];
+  if (!bunnyLibraryId) missingEnvVars.push('BUNNY_STREAM_LIBRARY_ID');
+  if (!bunnyApiKey) missingEnvVars.push('BUNNY_STREAM_API_KEY');
+  if (!bunnyCdnHostname) missingEnvVars.push('BUNNY_STREAM_CDN_HOSTNAME');
+
+  if (!bunnyHostingConfigured) {
+    res.status(503).json({
+      error: 'Bunny Stream credentials are not configured on the server. Set BUNNY_STREAM_LIBRARY_ID, BUNNY_STREAM_API_KEY, and BUNNY_STREAM_CDN_HOSTNAME.',
+      missingEnvVars
+    });
+    return;
+  }
+
+  const body = req.body || {};
+  const titleVal = typeof body.title === 'string' ? body.title.trim() : '';
+  const rightsConfirmed = body.rightsConfirmed === true;
+  const rightsLabel = typeof body.rightsLabel === 'string' && body.rightsLabel.trim()
+    ? body.rightsLabel.trim().slice(0, 120)
+    : 'Authorized Aurora Hosting Rights';
+  const rightsUrl = typeof body.rightsUrl === 'string' && isSafeHttpUrl(body.rightsUrl.trim())
+    ? body.rightsUrl.trim()
+    : 'https://creativecommons.org/publicdomain/mark/1.0/';
+  const rightsNote = typeof body.rightsNote === 'string' && body.rightsNote.trim()
+    ? body.rightsNote.trim().slice(0, 400)
+    : 'Administrator confirmed authorization to host and stream this video asset.';
+  const tmdbId = Number.isInteger(Number(body.tmdbId)) && Number(body.tmdbId) > 0 ? Number(body.tmdbId) : undefined;
+  const linkedSourceId = typeof body.linkedSourceId === 'string' && body.linkedSourceId.trim() ? body.linkedSourceId.trim() : undefined;
+  const fileName = typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 200) : undefined;
+  const fileSizeBytes = Number.isFinite(Number(body.fileSizeBytes)) && Number(body.fileSizeBytes) > 0 ? Number(body.fileSizeBytes) : undefined;
+
+  if (!titleVal) {
+    res.status(400).json({ error: 'Video title is required' });
+    return;
+  }
+  if (!rightsConfirmed) {
+    res.status(400).json({ error: 'You must confirm Aurora is legally authorized to host and stream this video before uploading.' });
+    return;
+  }
+
+  try {
+    const bunnyRes = await fetch(`https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos`, {
+      method: 'POST',
+      headers: {
+        AccessKey: bunnyApiKey,
+        'Content-Type': 'application/json',
+        accept: 'application/json'
+      },
+      body: JSON.stringify({ title: titleVal }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!bunnyRes.ok) {
+      const errText = await bunnyRes.text().catch(() => '');
+      res.status(502).json({ error: `Bunny Stream rejected asset creation (${bunnyRes.status}): ${errText.slice(0, 200)}` });
+      return;
+    }
+    const created = (await bunnyRes.json()) as { guid?: string };
+    const videoGuid = created?.guid || '';
+    if (!videoGuid) {
+      res.status(502).json({ error: 'Bunny Stream did not return a video GUID' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const asset: HostedVideoAsset = {
+      id: crypto.randomUUID().slice(0, 12),
+      provider: 'bunny-stream',
+      videoGuid,
+      title: titleVal,
+      tmdbId,
+      linkedSourceId,
+      status: 'queued',
+      encodeProgress: 0,
+      hlsUrl: `https://${bunnyCdnHostname}/${encodeURIComponent(videoGuid)}/playlist.m3u8`,
+      embedUrl: `https://iframe.mediadelivery.net/embed/${encodeURIComponent(bunnyLibraryId)}/${encodeURIComponent(videoGuid)}`,
+      rightsConfirmed: true,
+      rightsLabel,
+      rightsUrl,
+      rightsNote,
+      fileName,
+      fileSizeBytes,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    hostedVideos.unshift(asset);
+    saveStoreToDisk();
+    res.status(201).json({ ok: true, asset });
+  } catch {
+    res.status(502).json({ error: 'Could not reach Bunny Stream API' });
+  }
+});
+
+app.put(
+  '/api/admin/hosting/videos/:id/upload',
+  requireAdmin,
+  express.raw({ type: ['video/*', 'application/octet-stream'], limit: '2gb' }),
+  async (req, res) => {
+    if (!bunnyHostingConfigured) {
+      res.status(503).json({ error: 'Bunny Stream credentials are not configured on the server' });
+      return;
+    }
+    const asset = hostedVideos.find(v => v.id === req.params.id);
+    if (!asset) {
+      res.status(404).json({ error: 'Hosted video asset not found' });
+      return;
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ error: 'Video file binary payload is required' });
+      return;
+    }
+    asset.status = 'uploading';
+    asset.fileSizeBytes = req.body.length;
+    asset.updatedAt = new Date().toISOString();
+    saveStoreToDisk();
+
+    try {
+      const uploadRes = await fetch(
+        `https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos/${encodeURIComponent(asset.videoGuid)}`,
+        {
+          method: 'PUT',
+          headers: {
+            AccessKey: bunnyApiKey,
+            'Content-Type': 'application/octet-stream'
+          },
+          body: new Uint8Array(req.body),
+          signal: AbortSignal.timeout(120000)
+        }
+      );
+      if (!uploadRes.ok) {
+        const msg = await uploadRes.text().catch(() => '');
+        asset.status = 'failed';
+        asset.errorMessage = `Bunny upload failed (${uploadRes.status}): ${msg.slice(0, 200)}`;
+        asset.updatedAt = new Date().toISOString();
+        saveStoreToDisk();
+        res.status(502).json({ error: asset.errorMessage, asset });
+        return;
+      }
+      asset.status = 'processing';
+      asset.errorMessage = undefined;
+      asset.updatedAt = new Date().toISOString();
+      saveStoreToDisk();
+      res.json({ ok: true, asset });
+    } catch {
+      asset.status = 'failed';
+      asset.errorMessage = 'Network error uploading video binary to Bunny Stream';
+      asset.updatedAt = new Date().toISOString();
+      saveStoreToDisk();
+      res.status(502).json({ error: asset.errorMessage, asset });
+    }
+  }
+);
+
+app.get('/api/admin/hosting/videos/:id/sync', requireAdmin, async (req, res) => {
+  if (!bunnyHostingConfigured) {
+    res.status(503).json({ error: 'Bunny Stream credentials are not configured on the server' });
+    return;
+  }
+  const asset = hostedVideos.find(v => v.id === req.params.id);
+  if (!asset) {
+    res.status(404).json({ error: 'Hosted video asset not found' });
+    return;
+  }
+  try {
+    const statusRes = await fetch(
+      `https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos/${encodeURIComponent(asset.videoGuid)}`,
+      {
+        headers: { AccessKey: bunnyApiKey, accept: 'application/json' },
+        signal: AbortSignal.timeout(8000)
+      }
+    );
+    if (!statusRes.ok) {
+      res.status(502).json({ error: `Bunny status check returned HTTP ${statusRes.status}` });
+      return;
+    }
+    const info = (await statusRes.json()) as {
+      status?: number;
+      encodeProgress?: number;
+      length?: number;
+      availableResolutions?: string;
+    };
+    const nextStatus = mapBunnyStatus(Number(info.status ?? 0));
+    asset.status = nextStatus;
+    asset.encodeProgress = Number.isFinite(Number(info.encodeProgress)) ? Number(info.encodeProgress) : asset.encodeProgress;
+    if (Number.isFinite(Number(info.length)) && Number(info.length) > 0) {
+      asset.runtimeSeconds = Math.round(Number(info.length));
+    }
+    asset.hlsUrl = `https://${bunnyCdnHostname}/${encodeURIComponent(asset.videoGuid)}/playlist.m3u8`;
+    asset.embedUrl = `https://iframe.mediadelivery.net/embed/${encodeURIComponent(bunnyLibraryId)}/${encodeURIComponent(asset.videoGuid)}`;
+    asset.updatedAt = new Date().toISOString();
+
+    let linkedSource: AdminCuratedSource | null = null;
+    if (asset.status === 'ready' && asset.hlsUrl && (asset.tmdbId || asset.linkedSourceId)) {
+      const hlsProbe = await verifyMediaStream(asset.hlsUrl, true);
+      if (hlsProbe.body.ok) {
+        linkedSource = await linkHostedAssetToMovie(asset, {});
+      } else {
+        asset.errorMessage = hlsProbe.body.error || 'HLS playlist is not reachable yet on CDN';
+      }
+    }
+    saveStoreToDisk();
+    res.json({ ok: true, asset, linkedSource });
+  } catch {
+    res.status(502).json({ error: 'Could not poll Bunny Stream asset status' });
+  }
+});
+
+app.post('/api/admin/hosting/videos/:id/link', requireAdmin, async (req, res) => {
+  const asset = hostedVideos.find(v => v.id === req.params.id);
+  if (!asset) {
+    res.status(404).json({ error: 'Hosted video asset not found' });
+    return;
+  }
+  if (asset.status !== 'ready') {
+    res.status(409).json({
+      error: `Video asset is currently "${asset.status}" (${asset.encodeProgress}% encoded). Wait until Bunny Stream marks the video ready before linking it to a movie.`
+    });
+    return;
+  }
+  if (!asset.hlsUrl || !isAllowedMediaHost(asset.hlsUrl)) {
+    res.status(409).json({ error: 'Hosted video asset does not have a valid HLS playlist URL yet.' });
+    return;
+  }
+  const hlsProbe = await verifyMediaStream(asset.hlsUrl, true);
+  if (!hlsProbe.body.ok) {
+    res.status(409).json({
+      error: `HLS playlist failed readiness check (${hlsProbe.body.error || 'playlist unavailable'}). Retry sync after CDN propagation completes.`
+    });
+    return;
+  }
+  const tmdbId = Number.isInteger(Number(req.body?.tmdbId)) && Number(req.body.tmdbId) > 0 ? Number(req.body.tmdbId) : undefined;
+  const linkedSourceId = typeof req.body?.linkedSourceId === 'string' && req.body.linkedSourceId.trim()
+    ? req.body.linkedSourceId.trim()
+    : undefined;
+  if (!tmdbId && !linkedSourceId) {
+    res.status(400).json({ error: 'Provide an existing movie TMDB ID or catalog source ID to link' });
+    return;
+  }
+  asset.tmdbId = tmdbId ?? asset.tmdbId;
+  asset.linkedSourceId = linkedSourceId ?? asset.linkedSourceId;
+  asset.updatedAt = new Date().toISOString();
+
+  const linkedSource = await linkHostedAssetToMovie(asset, {
+    tmdbId,
+    linkedSourceId,
+    year: Number(req.body?.year),
+    contentType: req.body?.contentType === 'short' ? 'short' : 'feature',
+    description: typeof req.body?.description === 'string' ? req.body.description : undefined
+  });
+  saveStoreToDisk();
+  res.json({ ok: true, asset, linkedSource });
+});
+
+app.delete('/api/admin/hosting/videos/:id', requireAdmin, async (req, res) => {
+  const idx = hostedVideos.findIndex(v => v.id === req.params.id);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Hosted video asset not found' });
+    return;
+  }
+  const [removed] = hostedVideos.splice(idx, 1);
+  if (bunnyHostingConfigured && removed.videoGuid) {
+    try {
+      await fetch(
+        `https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos/${encodeURIComponent(removed.videoGuid)}`,
+        {
+          method: 'DELETE',
+          headers: { AccessKey: bunnyApiKey },
+          signal: AbortSignal.timeout(6000)
+        }
+      );
+    } catch {}
+  }
+  saveStoreToDisk();
+  res.json({ ok: true });
 });
 
 // TMDB Proxy with TTL cache
@@ -1250,14 +2137,17 @@ app.get('/api/watch-providers', async (req, res) => {
 });
 
 function convertSrtToVtt(raw: string): string {
-  const clean = raw.replace(/^\uFEFF/, '');
-  if (clean.trimStart().startsWith('WEBVTT')) return clean;
+  const clean = raw.replace(/^\uFEFF/, '').trim();
+  if (!clean || /^<!doctype\s+html|^<html/i.test(clean)) return '';
+  if (clean.startsWith('WEBVTT')) return clean;
   const normalized = clean
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
+    .replace(/<\/?font[^>]*>/gi, '')
     .replace(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/g, (_m, hh, mm, ss, ms) => {
       return `${String(hh).padStart(2, '0')}:${mm}:${ss}.${String(ms).padEnd(3, '0')}`;
     });
+  if (!normalized.includes('-->')) return '';
   return `WEBVTT\n\n${normalized}`;
 }
 
@@ -1330,7 +2220,7 @@ function inferMediaFormat(rawUrl: string, signature: string, contentType: string
   return 'unknown';
 }
 
-async function verifyMediaStream(rawUrl: string) {
+async function verifyMediaStream(rawUrl: string, skipCache = false) {
   if (!isAllowedMediaHost(rawUrl)) {
     return {
       httpStatus: 403,
@@ -1338,7 +2228,7 @@ async function verifyMediaStream(rawUrl: string) {
     };
   }
 
-  const cachedProbe = streamVerifyCache.get(rawUrl);
+  const cachedProbe = !skipCache ? streamVerifyCache.get(rawUrl) : undefined;
   if (cachedProbe && cachedProbe.expires > Date.now()) {
     return { httpStatus: 200, body: cachedProbe.body };
   }
@@ -1348,12 +2238,15 @@ async function verifyMediaStream(rawUrl: string) {
       method: 'GET',
       headers: {
         Range: 'bytes=0-131071',
+        Origin: 'https://aurora.local',
         'User-Agent': MEDIA_PROBE_UA
       },
       redirect: 'follow',
       signal: AbortSignal.timeout(9000)
     });
     const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    const acaoHeader = upstream.headers.get('access-control-allow-origin') || '';
+    let corsSupported = Boolean(acaoHeader && (acaoHeader === '*' || acaoHeader.startsWith('http')));
     const contentRange = upstream.headers.get('content-range') || '';
     const acceptRanges = upstream.headers.get('accept-ranges') || '';
     const rangeTotal = contentRange.includes('/') ? Number(contentRange.split('/')[1]) : 0;
@@ -1429,67 +2322,95 @@ async function verifyMediaStream(rawUrl: string) {
         browserCompatible = false;
         probeError = `Video codec (${codecs.join(', ')}) is not universally supported in HTML5 browsers`;
       }
+      if (contentType && !contentType.startsWith('video/') && !contentType.includes('mp4') && !contentType.includes('octet-stream')) {
+        browserCompatible = false;
+        probeError = `Unexpected MIME type for MP4: ${contentType}`;
+      }
     } else if (upstream.ok && isWebmSignature) {
       moovPosition = 'start';
       codecs = scanWebmCodecs(bytes);
+      if (contentType && !contentType.includes('webm') && !contentType.startsWith('video/') && !contentType.includes('octet-stream')) {
+        browserCompatible = false;
+        probeError = `Unexpected MIME type for WebM: ${contentType}`;
+      }
     } else if (upstream.ok && isHlsPlaylist) {
       moovPosition = 'start';
-      const lines = textSample.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-      if (lines.length > 0) {
-        try {
-          const baseHref = upstream.url || rawUrl;
-          const childUrl = new URL(lines[0], baseHref).toString();
-          if (isAllowedMediaHost(childUrl)) {
-            const childRes = await fetch(childUrl, {
-              method: 'GET',
-              headers: {
-                Range: 'bytes=0-32767',
-                'User-Agent': MEDIA_PROBE_UA
-              },
-              redirect: 'follow',
-              signal: AbortSignal.timeout(6000)
-            });
-            if (childRes.ok) {
-              const childBuf = await readBoundedBytes(childRes, 32768);
-              const childTxt = childBuf.toString('utf8');
-              if (childTxt.trimStart().startsWith('#EXTM3U')) {
-                const segLines = childTxt.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-                if (segLines.length > 0) {
-                  const segUrl = new URL(segLines[0], childRes.url || childUrl).toString();
-                  if (isAllowedMediaHost(segUrl)) {
-                    const segHead = await fetch(segUrl, {
-                      method: 'HEAD',
-                      headers: { 'User-Agent': MEDIA_PROBE_UA },
-                      redirect: 'follow',
-                      signal: AbortSignal.timeout(5000)
-                    });
-                    if (segHead.ok) {
-                      hlsVerified = true;
-                    } else {
+      if (!corsSupported) {
+        browserCompatible = false;
+        probeError = 'HLS playlist does not send Access-Control-Allow-Origin CORS headers required by hls.js';
+      } else {
+        const lines = textSample.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+        if (lines.length > 0) {
+          try {
+            const baseHref = upstream.url || rawUrl;
+            const childUrl = new URL(lines[0], baseHref).toString();
+            if (isAllowedMediaHost(childUrl)) {
+              const childRes = await fetch(childUrl, {
+                method: 'GET',
+                headers: {
+                  Range: 'bytes=0-32767',
+                  Origin: 'https://aurora.local',
+                  'User-Agent': MEDIA_PROBE_UA
+                },
+                redirect: 'follow',
+                signal: AbortSignal.timeout(6000)
+              });
+              const childAcao = childRes.headers.get('access-control-allow-origin') || '';
+              if (!childAcao) corsSupported = false;
+              if (childRes.ok && childAcao) {
+                const childBuf = await readBoundedBytes(childRes, 32768);
+                const childTxt = childBuf.toString('utf8');
+                if (childTxt.trimStart().startsWith('#EXTM3U')) {
+                  const segLines = childTxt.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+                  if (segLines.length > 0) {
+                    const segUrl = new URL(segLines[0], childRes.url || childUrl).toString();
+                    if (isAllowedMediaHost(segUrl)) {
                       const segRange = await fetch(segUrl, {
                         method: 'GET',
-                        headers: { Range: 'bytes=0-1023', 'User-Agent': MEDIA_PROBE_UA },
+                        headers: {
+                          Range: 'bytes=0-1023',
+                          Origin: 'https://aurora.local',
+                          'User-Agent': MEDIA_PROBE_UA
+                        },
                         redirect: 'follow',
                         signal: AbortSignal.timeout(5000)
                       });
                       await readBoundedBytes(segRange, 1024);
-                      hlsVerified = segRange.ok;
+                      const segCt = (segRange.headers.get('content-type') || '').toLowerCase();
+                      const segAcao = segRange.headers.get('access-control-allow-origin') || '';
+                      if (!segAcao) corsSupported = false;
+                      if (segRange.ok && segAcao && !segCt.includes('text/html')) {
+                        hlsVerified = true;
+                      } else {
+                        probeError = !segRange.ok
+                          ? `HLS segment returned HTTP ${segRange.status}`
+                          : !segAcao
+                            ? 'HLS segment missing CORS Access-Control-Allow-Origin header'
+                            : `Invalid HLS segment MIME type: ${segCt}`;
+                      }
+                    } else {
+                      hlsVerified = true;
                     }
-                  } else {
-                    hlsVerified = true;
                   }
+                } else {
+                  // Direct segment listed in media playlist
+                  const childCt = (childRes.headers.get('content-type') || '').toLowerCase();
+                  if (!childCt.includes('text/html')) hlsVerified = true;
+                  else probeError = `HLS segment returned unexpected MIME type (${childCt})`;
                 }
               } else {
-                hlsVerified = true;
+                probeError = !childRes.ok
+                  ? `HLS child playlist returned HTTP ${childRes.status}`
+                  : 'HLS child playlist missing Access-Control-Allow-Origin header';
               }
             } else {
-              probeError = `HLS child playlist returned HTTP ${childRes.status}`;
+              hlsVerified = true;
             }
-          } else {
-            hlsVerified = true;
+          } catch {
+            probeError = 'Could not verify HLS child segments';
           }
-        } catch {
-          probeError = 'Could not verify HLS child segments';
+        } else {
+          probeError = 'HLS playlist contains no variant or segment entries';
         }
       }
     }
@@ -1515,6 +2436,7 @@ async function verifyMediaStream(rawUrl: string) {
       contentLength,
       acceptRanges: acceptRanges || (rangeSupported ? 'bytes' : ''),
       rangeSupported,
+      corsSupported,
       signature,
       moovPosition,
       codecs,
@@ -1583,11 +2505,12 @@ async function verifyEmbedTarget(rawUrl: string) {
 app.get('/api/free-films/verify', async (req, res) => {
   const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   const verifyType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+  const fresh = req.query.fresh === '1';
   if (!rawUrl) {
     res.status(400).json({ ok: false, error: 'Missing url parameter' });
     return;
   }
-  const result = verifyType === 'embed' ? await verifyEmbedTarget(rawUrl) : await verifyMediaStream(rawUrl);
+  const result = verifyType === 'embed' ? await verifyEmbedTarget(rawUrl) : await verifyMediaStream(rawUrl, fresh);
   res.status(result.httpStatus).json(result.body);
 });
 
@@ -1602,7 +2525,7 @@ app.get('/api/catalog/audit', async (_req, res) => {
           id: src.id,
           title: src.title,
           url: target,
-          classification: src.sourceVerified === false || !probe.body.ok ? 'unavailable' : 'external-provider',
+          classification: src.sourceVerified === false || !probe.body.ok ? 'unavailable' : 'verified-playable',
           ok: Boolean(probe.body.ok),
           format: 'embed' as const,
           status: (probe.body as any).status,
@@ -1634,11 +2557,12 @@ app.get('/api/catalog/audit', async (_req, res) => {
 });
 
 app.post('/api/catalog/audit', async (req, res) => {
-  const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 40) : [];
+  const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 60) : [];
   if (!items.length) {
     res.status(400).json({ error: 'Provide an items array of { id, title, url }' });
     return;
   }
+  const nowIso = new Date().toISOString();
   const results = await Promise.all(
     items.map(async (item: any) => {
       const id = typeof item?.id === 'string' ? item.id.slice(0, 120) : 'unknown';
@@ -1649,6 +2573,16 @@ app.post('/api/catalog/audit', async (req, res) => {
         return { id, title: titleVal, url: '', ok: false, format: 'unknown', error: 'Missing stream URL' };
       }
       const probe = kind === 'embed' ? await verifyEmbedTarget(rawUrl) : await verifyMediaStream(rawUrl);
+      const existing = sourceRuntimeChecks[id] || { sourceId: id, url: rawUrl };
+      sourceRuntimeChecks[id] = {
+        ...existing,
+        sourceId: id,
+        url: rawUrl,
+        urlCheckOk: Boolean(probe.body.ok),
+        urlCheckAt: nowIso,
+        urlCheckFormat: probe.body.format || 'unknown',
+        urlCheckError: probe.body.ok ? undefined : probe.body.error || 'URL check failed'
+      };
       return {
         id,
         title: titleVal,
@@ -1657,11 +2591,13 @@ app.post('/api/catalog/audit', async (req, res) => {
       };
     })
   );
+  saveStoreToDisk();
   res.json({
     ok: true,
     total: results.length,
     verifiedCount: results.filter(r => r.ok).length,
     failedCount: results.filter(r => !r.ok).length,
+    sourceRuntimeChecks,
     results
   });
 });
@@ -1684,6 +2620,10 @@ app.get('/api/subtitles', async (req, res) => {
     }
     const text = await upstream.text();
     const vtt = convertSrtToVtt(text);
+    if (!vtt) {
+      res.status(422).send('Subtitle file is empty or invalid');
+      return;
+    }
     res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
     res.send(vtt);
   } catch {

@@ -32,10 +32,12 @@ type VideoPlayerProps = {
   savedCompleted?: boolean;
   autoResumeSeconds?: number | null;
   initialPlaybackRate?: number;
+  initialSubtitleLang?: string;
   onPreferencesChange?: (prefs: { preferred_playback_speed?: number; preferred_subtitle_lang?: string }) => void;
   onConsumeAutoResume: () => void;
   onProgress: (currentTime: number, duration: number, forceSync?: boolean) => void;
   onPlayNext?: (nextId: string) => void;
+  onClose?: () => void;
 };
 
 type AudioOption = { index: number; label: string };
@@ -45,11 +47,12 @@ const MAX_TRANSIENT_RETRIES = 2;
 const STALL_TIMEOUT_MS = 11000;
 
 function convertClientSrtToVtt(raw: string): string {
-  const clean = raw.replace(/^\uFEFF/, '');
-  if (clean.trimStart().startsWith('WEBVTT')) return clean;
+  const clean = raw.replace(/^\uFEFF/, '').trim();
+  if (clean.startsWith('WEBVTT')) return clean;
   const normalized = clean
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
+    .replace(/<\/?font[^>]*>/gi, '')
     .replace(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/g, (_m, hh, mm, ss, ms) => {
       return `${String(hh).padStart(2, '0')}:${mm}:${ss}.${String(ms).padEnd(3, '0')}`;
     });
@@ -65,10 +68,12 @@ export default function VideoPlayer({
   savedCompleted = false,
   autoResumeSeconds = null,
   initialPlaybackRate = 1,
+  initialSubtitleLang = 'off',
   onPreferencesChange,
   onConsumeAutoResume,
   onProgress,
-  onPlayNext
+  onPlayNext,
+  onClose
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -77,10 +82,13 @@ export default function VideoPlayer({
   const retryTimerRef = useRef<number | null>(null);
   const stallTimerRef = useRef<number | null>(null);
   const lastProgressAtRef = useRef<number>(Date.now());
+  const hlsStallRecoveriesRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
 
   const [playerStatus, setPlayerStatus] = useState<'loading' | 'ready' | 'error' | 'unavailable' | 'iframe'>('loading');
   const [isBuffering, setIsBuffering] = useState<boolean>(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
+  const [browserVerifiedInSession, setBrowserVerifiedInSession] = useState<boolean>(false);
   const [statusDetail, setStatusDetail] = useState<string>('');
   const [durationStatus, setDurationStatus] = useState<'pending' | 'matched' | 'mismatch' | 'unknown'>('pending');
   const [measuredDuration, setMeasuredDuration] = useState<number>(0);
@@ -102,7 +110,8 @@ export default function VideoPlayer({
 
   // Subtitles & audio tracks
   const [localSubTrack, setLocalSubTrack] = useState<{ label: string; url: string } | null>(null);
-  const [activeSubtitle, setActiveSubtitle] = useState<string>('off');
+  const [activeSubtitle, setActiveSubtitle] = useState<string>(initialSubtitleLang || 'off');
+  const [subtitleError, setSubtitleError] = useState<string>('');
   const [audioTracks, setAudioTracks] = useState<AudioOption[]>([]);
   const [activeAudioTrack, setActiveAudioTrack] = useState<number>(0);
 
@@ -180,10 +189,71 @@ export default function VideoPlayer({
   const activeSource = candidateSources[safeFallbackIndex];
   const activeMediaUrl = activeSource?.url || '';
   const isEmbedActive = activeSource?.kind === 'embed';
-  const activeFormatLabel = isEmbedActive ? 'EMBED' : detectStreamFormatLabel(activeMediaUrl, film.playerType);
+  const activeFormatLabel = isEmbedActive
+    ? 'EMBED'
+    : activeSource
+      ? (activeSource.kind.toUpperCase() as 'MP4' | 'WEBM' | 'HLS' | 'EMBED')
+      : detectStreamFormatLabel(activeMediaUrl, film.playerType);
   const isHlsStream = activeFormatLabel === 'HLS';
   const usingFallbackSource = safeFallbackIndex > 0;
   const embedSourceCandidate = useMemo(() => resolvedSources.find(s => s.kind === 'embed'), [resolvedSources]);
+  const reportedPlaybackRef = useRef<Set<string>>(new Set());
+
+  function reportSourceStatus(eventKind: 'url-check' | 'browser-playback', url: string, ok: boolean, error?: string) {
+    if (!url) return;
+    const key = `${eventKind}:${film.id}:${url}:${ok ? 'ok' : 'err'}`;
+    if (reportedPlaybackRef.current.has(key)) return;
+    reportedPlaybackRef.current.add(key);
+    fetch('/api/analytics/playback-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceId: film.id,
+        url,
+        event: eventKind,
+        ok,
+        format: activeFormatLabel.toLowerCase(),
+        error
+      })
+    }).catch(() => {});
+  }
+
+  function attemptPlay(video: HTMLVideoElement) {
+    video.play()
+      .then(() => {
+        if (mountedRef.current) setAutoplayBlocked(false);
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        const name = (err as { name?: string })?.name || '';
+        if (name === 'NotAllowedError') {
+          setAutoplayBlocked(true);
+          setIsPlaying(false);
+          setStatusDetail('Browser paused autoplay with audio — press Play to start.');
+        }
+      });
+  }
+
+  function tryNextSource() {
+    if (candidateSources.length <= 1) return;
+    clearScheduledRetries();
+    const nextIdx = (safeFallbackIndex + 1) % candidateSources.length;
+    const nextSrc = candidateSources[nextIdx];
+    const video = videoRef.current;
+    if (video && Number.isFinite(video.currentTime) && video.currentTime > 1) {
+      pendingQualitySeekRef.current = video.currentTime;
+      pendingShouldPlayRef.current = !video.paused || isPlaying;
+    }
+    setTransientRetryCount(0);
+    setEmbedLoaded(false);
+    setAutoplayBlocked(false);
+    setBrowserVerifiedInSession(false);
+    hlsStallRecoveriesRef.current = 0;
+    setStatusDetail(`Switching to ${nextSrc.label} (${nextSrc.kind.toUpperCase()})…`);
+    setPlayerStatus(nextSrc.kind === 'embed' ? 'iframe' : 'loading');
+    setIsBuffering(false);
+    setFallbackIndex(nextIdx);
+  }
 
   function clearScheduledRetries() {
     if (retryTimerRef.current) {
@@ -202,13 +272,25 @@ export default function VideoPlayer({
     setTransientRetryCount(0);
     setRetryNonce(0);
     setIsBuffering(false);
+    setAutoplayBlocked(false);
+    setBrowserVerifiedInSession(false);
+    hlsStallRecoveriesRef.current = 0;
     setEmbedLoaded(false);
     setStatusDetail('');
     setHlsLevels([]);
     setSelectedHlsLevel(-1);
     setAudioTracks([]);
     setActiveAudioTrack(0);
-    setActiveSubtitle('off');
+    setSubtitleError('');
+    const matchedPrefSub =
+      initialSubtitleLang && initialSubtitleLang !== 'off'
+        ? film.subtitles?.find(
+            s =>
+              s.lang.toLowerCase() === initialSubtitleLang.toLowerCase() ||
+              s.label.toLowerCase() === initialSubtitleLang.toLowerCase()
+          )?.label || 'off'
+        : 'off';
+    setActiveSubtitle(matchedPrefSub);
     setLocalSubTrack(prev => {
       if (prev?.url.startsWith('blob:')) URL.revokeObjectURL(prev.url);
       return null;
@@ -239,7 +321,7 @@ export default function VideoPlayer({
     };
   }, [localSubTrack]);
 
-  // Verify active stream or authorized embed target via backend probe
+  // Verify active stream or authorized embed target via backend header & container probe
   useEffect(() => {
     if (!isHttpUrl(activeMediaUrl)) {
       setPlayerStatus('unavailable');
@@ -263,6 +345,7 @@ export default function VideoPlayer({
             contentType: data.contentType,
             error: data.error
           });
+          reportSourceStatus('url-check', activeMediaUrl, Boolean(data.ok), data.error);
           if (!data.ok) {
             advanceToFallbackOrError(data.error || 'Embedded player blocked or unavailable', false);
           }
@@ -286,6 +369,7 @@ export default function VideoPlayer({
           contentLength: data.contentLength,
           acceptRanges: data.acceptRanges,
           rangeSupported: Boolean(data.rangeSupported),
+          corsSupported: typeof data.corsSupported === 'boolean' ? data.corsSupported : undefined,
           signature: data.signature,
           moovPosition: data.moovPosition,
           codecs: Array.isArray(data.codecs) ? data.codecs : undefined,
@@ -293,6 +377,7 @@ export default function VideoPlayer({
           hlsVerified: data.hlsVerified,
           error: data.error
         });
+        reportSourceStatus('url-check', activeMediaUrl, Boolean(data.ok), data.error);
         if (!data.ok) {
           advanceToFallbackOrError(data.error || 'Stream verification failed', false);
         }
@@ -337,8 +422,9 @@ export default function VideoPlayer({
       if (!video || video.paused || video.ended || video.readyState >= 3) return;
       if (Date.now() - lastProgressAtRef.current > STALL_TIMEOUT_MS) {
         lastProgressAtRef.current = Date.now();
-        if (hlsRef.current) {
-          setStatusDetail('Playback stalled — refreshing HLS buffer…');
+        if (hlsRef.current && hlsStallRecoveriesRef.current < 2) {
+          hlsStallRecoveriesRef.current += 1;
+          setStatusDetail(`Playback stalled — refreshing HLS buffer (${hlsStallRecoveriesRef.current}/2)…`);
           hlsRef.current.startLoad();
         } else {
           advanceToFallbackOrError('Playback stalled for more than 11 seconds', true);
@@ -378,6 +464,9 @@ export default function VideoPlayer({
       const nextSrc = candidateSources[safeFallbackIndex + 1];
       setTransientRetryCount(0);
       setEmbedLoaded(false);
+      setAutoplayBlocked(false);
+      setBrowserVerifiedInSession(false);
+      hlsStallRecoveriesRef.current = 0;
       setStatusDetail(`Source failed (${reason}). Switching to ${nextSrc.kind.toUpperCase()} (${safeFallbackIndex + 2}/${candidateSources.length})…`);
       setPlayerStatus(nextSrc.kind === 'embed' ? 'iframe' : 'loading');
       setIsBuffering(false);
@@ -385,8 +474,10 @@ export default function VideoPlayer({
       return;
     }
 
+    reportSourceStatus('browser-playback', activeMediaUrl, false, reason);
     setStatusDetail(reason);
     setIsBuffering(false);
+    setAutoplayBlocked(false);
     setPlayerStatus('error');
     setIsPlaying(false);
   }
@@ -404,7 +495,15 @@ export default function VideoPlayer({
     setPlayerStatus('loading');
     setHlsLevels([]);
     setSelectedHlsLevel(-1);
+    setAutoplayBlocked(false);
+    setBrowserVerifiedInSession(false);
+    hlsStallRecoveriesRef.current = 0;
     lastProgressAtRef.current = Date.now();
+
+    if (activeFormatLabel === 'WEBM' && !video.canPlayType('video/webm')) {
+      advanceToFallbackOrError('WebM playback is not supported in this browser', false);
+      return;
+    }
 
     if (isHlsStream) {
       if (Hls.isSupported()) {
@@ -462,9 +561,12 @@ export default function VideoPlayer({
             hls.recoverMediaError();
             return;
           }
+          const detailMsg = data.response?.code === 0
+            ? 'HLS stream blocked by CORS or unreachable network'
+            : `HLS ${data.details || 'stream error'}`;
           hls.destroy();
           hlsRef.current = null;
-          advanceToFallbackOrError(`HLS ${data.details || 'stream error'}`, false);
+          advanceToFallbackOrError(detailMsg, false);
         });
 
         return () => {
@@ -476,7 +578,7 @@ export default function VideoPlayer({
         };
       }
 
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      if (video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('audio/mpegurl')) {
         video.src = activeMediaUrl;
         video.load();
         return () => {
@@ -498,7 +600,7 @@ export default function VideoPlayer({
       video.removeAttribute('src');
       video.load();
     };
-  }, [film.id, activeMediaUrl, isHlsStream, retryNonce]);
+  }, [film.id, activeMediaUrl, isHlsStream, activeFormatLabel, retryNonce]);
 
   // Sync HTML5 textTracks mode cleanly with activeSubtitle selection
   function syncTextTracks(targetSub: string) {
@@ -634,7 +736,7 @@ export default function VideoPlayer({
   function togglePlayPause() {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) video.play().catch(() => {});
+    if (video.paused) attemptPlay(video);
     else video.pause();
   }
 
@@ -645,7 +747,7 @@ export default function VideoPlayer({
     const next = Math.max(0, Math.min(duration, seconds));
     if (video.readyState >= 1) {
       video.currentTime = next;
-      if (shouldPlay) video.play().catch(() => {});
+      if (shouldPlay) attemptPlay(video);
     } else {
       pendingQualitySeekRef.current = next;
       if (shouldPlay) pendingShouldPlayRef.current = true;
@@ -683,6 +785,13 @@ export default function VideoPlayer({
     onPreferencesChange?.({ preferred_playback_speed: speed });
   }
 
+  function changeSubtitleSelection(nextKey: string) {
+    setSubtitleError('');
+    setActiveSubtitle(nextKey);
+    const chosen = subtitleOptions.find(s => s.key === nextKey);
+    onPreferencesChange?.({ preferred_subtitle_lang: nextKey === 'off' ? 'off' : (chosen?.lang || nextKey) });
+  }
+
   function switchSourceQuality(url: string) {
     clearScheduledRetries();
     if (url === activeMediaUrl && fallbackIndex === 0) return;
@@ -693,6 +802,9 @@ export default function VideoPlayer({
     }
     setTransientRetryCount(0);
     setFallbackIndex(0);
+    setAutoplayBlocked(false);
+    setBrowserVerifiedInSession(false);
+    hlsStallRecoveriesRef.current = 0;
     setStatusDetail('');
     setSelectedQualityUrl(url);
   }
@@ -780,7 +892,20 @@ export default function VideoPlayer({
               >
                 Retry playback
               </button>
-              <a className="archiveSourceButton" href={film.itemUrl} target="_blank" rel="noopener noreferrer">Open source record</a>
+              {candidateSources.length > 1 && (
+                <button
+                  type="button"
+                  className="archiveSourceButton"
+                  onClick={tryNextSource}
+                >
+                  Try Next Source
+                </button>
+              )}
+              {onClose && (
+                <button type="button" className="archiveSourceButton" onClick={onClose}>
+                  Back to Movie Details
+                </button>
+              )}
             </div>
           </div>
         ) : isEmbedActive && isHttpUrl(activeMediaUrl) ? (
@@ -796,8 +921,10 @@ export default function VideoPlayer({
               loading="eager"
               onLoad={() => {
                 setEmbedLoaded(true);
+                setBrowserVerifiedInSession(true);
                 setPlayerStatus('iframe');
                 setStatusDetail('');
+                reportSourceStatus('browser-playback', activeMediaUrl, true);
               }}
               onError={() => {
                 advanceToFallbackOrError('Authorized embedded player failed to load', false);
@@ -814,7 +941,7 @@ export default function VideoPlayer({
         ) : isHttpUrl(activeMediaUrl) ? (
           <>
             <video
-              key={film.id}
+              key={`${film.id}:${activeSource?.id || activeMediaUrl}:${retryNonce}`}
               ref={videoRef}
               controls
               playsInline
@@ -863,16 +990,16 @@ export default function VideoPlayer({
                   pendingQualitySeekRef.current = null;
                   if (pendingShouldPlayRef.current) {
                     pendingShouldPlayRef.current = false;
-                    video.play().catch(() => {});
+                    attemptPlay(video);
                   }
                 } else if (autoResumeSeconds !== null && Number.isFinite(actualDuration) && autoResumeSeconds < actualDuration) {
                   video.currentTime = autoResumeSeconds;
                   onConsumeAutoResume();
                   setResumePromptSeconds(null);
-                  video.play().catch(() => {});
+                  attemptPlay(video);
                 } else if (pendingShouldPlayRef.current || autoPlayOnStart) {
                   pendingShouldPlayRef.current = false;
-                  video.play().catch(() => {});
+                  attemptPlay(video);
                 }
               }}
               onLoadedData={() => {
@@ -884,17 +1011,22 @@ export default function VideoPlayer({
               }}
               onCanPlay={() => {
                 saveLastSuccessfulSource(film.id, activeMediaUrl);
+                setBrowserVerifiedInSession(true);
+                reportSourceStatus('browser-playback', activeMediaUrl, true);
                 setPlayerStatus('ready');
                 setIsBuffering(false);
-                setStatusDetail('');
                 lastProgressAtRef.current = Date.now();
               }}
               onWaiting={() => setIsBuffering(true)}
               onStalled={() => setIsBuffering(true)}
               onPlaying={() => {
                 saveLastSuccessfulSource(film.id, activeMediaUrl);
+                setBrowserVerifiedInSession(true);
+                reportSourceStatus('browser-playback', activeMediaUrl, true);
                 setPlayerStatus('ready');
                 setIsBuffering(false);
+                setAutoplayBlocked(false);
+                hlsStallRecoveriesRef.current = 0;
                 setStatusDetail('');
                 setIsPlaying(true);
                 setNextCountdown(null);
@@ -906,6 +1038,7 @@ export default function VideoPlayer({
               }}
               onTimeUpdate={event => {
                 setIsBuffering(false);
+                hlsStallRecoveriesRef.current = 0;
                 lastProgressAtRef.current = Date.now();
                 const ct = event.currentTarget.currentTime;
                 const dur = event.currentTarget.duration;
@@ -934,6 +1067,7 @@ export default function VideoPlayer({
                   src={sub.src}
                   srcLang={sub.lang}
                   label={sub.label}
+                  onError={() => setSubtitleError(`Could not load subtitle track "${sub.label}"`)}
                 />
               ))}
             </video>
@@ -954,7 +1088,23 @@ export default function VideoPlayer({
               </div>
             )}
 
-            {isBuffering && playerStatus === 'ready' && (
+            {autoplayBlocked && playerStatus === 'ready' && !isPlaying && (
+              <div className="archiveAutoplayPrompt" role="dialog" aria-label="Click to start playback">
+                <button
+                  type="button"
+                  className="watchFullMovie"
+                  onClick={() => {
+                    const video = videoRef.current;
+                    if (video) attemptPlay(video);
+                  }}
+                >
+                  <Play size={18} fill="currentColor" /> Click to Start Playback
+                </button>
+                <small>Your browser blocked automatic playback with sound.</small>
+              </div>
+            )}
+
+            {isBuffering && playerStatus === 'ready' && !autoplayBlocked && (
               <div className="archiveBufferingPill" role="status">
                 <span className="archivePlayerSpinner small" />
                 <span>{statusDetail || `Buffering ${activeFormatLabel}…`}</span>
@@ -978,9 +1128,8 @@ export default function VideoPlayer({
           </>
         ) : (
           <div className="archivePlayerState unavailable" role="status">
-            <strong>Currently Unavailable</strong>
-            <small>No verified MP4, WebM, HLS, or permitted embed URL is listed for this title.</small>
-            <a className="archiveSourceButton" href={film.itemUrl} target="_blank" rel="noopener noreferrer">View source record</a>
+            <strong>Currently Unavailable on Aurora</strong>
+            <small>No playable MP4, WebM, HLS, or authorized embed source is currently available for this title.</small>
           </div>
         )}
       </div>
@@ -1138,7 +1287,7 @@ export default function VideoPlayer({
                   className="playerSelect"
                   aria-label="Subtitles"
                   value={activeSubtitle}
-                  onChange={e => setActiveSubtitle(e.target.value)}
+                  onChange={e => changeSubtitleSelection(e.target.value)}
                 >
                   <option value="off">Subtitles: Off</option>
                   {subtitleOptions.map(s => (
@@ -1163,6 +1312,12 @@ export default function VideoPlayer({
               onChange={handleLocalSubtitleUpload}
             />
 
+            {candidateSources.length > 1 && (
+              <button type="button" onClick={tryNextSource} title="Switch to the next authorized playback source">
+                Try Next Source
+              </button>
+            )}
+
             {embedSourceCandidate && (
               <button type="button" onClick={() => switchSourceQuality(embedSourceCandidate.url)}>
                 Embedded Player
@@ -1178,6 +1333,12 @@ export default function VideoPlayer({
             <button type="button" onClick={toggleFullscreen} aria-label="Toggle fullscreen">
               <Maximize2 size={14} /> Fullscreen
             </button>
+
+            {onClose && (
+              <button type="button" onClick={onClose} aria-label="Close player">
+                Close Player
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1234,17 +1395,19 @@ export default function VideoPlayer({
         </p>
       )}
 
+      {subtitleError && <p className="fallbackNotice">{subtitleError}</p>}
+
       <p className={`archiveDurationMatch ${durationStatus === 'matched' ? 'match' : durationStatus === 'mismatch' ? 'mismatch' : ''}`}>
         {durationStatus === 'matched' && (film.sourceVerified
-          ? `Verified complete ${activeFormatLabel} stream: measured video duration (${formatRuntime(measuredDuration)}) matches catalog runtime (${formatRuntime(film.runtimeSeconds)}).`
-          : `Measured video duration (${formatRuntime(measuredDuration)}) matches listed runtime (${formatRuntime(film.runtimeSeconds)}). Archival copy rights remain unverified.`)}
+          ? `${browserVerifiedInSession ? 'Browser playback confirmed' : 'Stream headers loaded'} (${activeFormatLabel}): measured duration (${formatRuntime(measuredDuration)}) matches catalog runtime (${formatRuntime(film.runtimeSeconds)}).`
+          : `Measured video duration (${formatRuntime(measuredDuration)}) matches listed runtime (${formatRuntime(film.runtimeSeconds)}). Rights/completeness verification pending.`)}
         {durationStatus === 'mismatch' && `Duration notice: measured video duration (${formatRuntime(measuredDuration)}) differs from catalog runtime (${formatRuntime(film.runtimeSeconds)}).`}
         {durationStatus === 'pending' && (sourceProbe.status === 'verified'
-          ? `Source stream reachable (${sourceProbe.signature || sourceProbe.contentType || activeFormatLabel}${sourceProbe.codecs?.length ? ` · ${sourceProbe.codecs.join('+')}` : ''}${sourceProbe.rangeSupported ? ', HTTP Range 206 seekable' : ''}). Loading duration metadata…`
+          ? `URL & header probe passed (${sourceProbe.signature || sourceProbe.contentType || activeFormatLabel}${sourceProbe.codecs?.length ? ` · ${sourceProbe.codecs.join('+')}` : ''}${sourceProbe.rangeSupported ? ', HTTP Range 206' : ''}${sourceProbe.corsSupported ? ', CORS OK' : ''}). Loading in browser player…`
           : sourceProbe.status === 'failed'
-            ? `Source stream check failed${sourceProbe.error ? ` (${sourceProbe.error})` : ''}; trying fallback mirror or source record.`
-            : 'Verifying stream signature, codecs, and HTTP Range metadata…')}
-        {durationStatus === 'unknown' && 'Embedded source duration is managed by the external provider.'}
+            ? `URL & header probe failed${sourceProbe.error ? ` (${sourceProbe.error})` : ''}; advancing to fallback source.`
+            : 'Running URL, container signature, CORS, and HTTP Range checks…')}
+        {durationStatus === 'unknown' && (browserVerifiedInSession ? 'Authorized embedded player loaded inside Aurora.' : 'Connecting to authorized embedded player inside Aurora.')}
       </p>
 
       <div className="archiveCredits">

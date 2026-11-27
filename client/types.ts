@@ -112,15 +112,19 @@ export type QualityVariant = {
 
 export type PlaybackStatus =
   | 'verified-playable'
-  | 'external-provider'
   | 'metadata-only'
   | 'unavailable';
 
 export type CatalogSourceCategory =
   | 'direct'
   | 'embed'
-  | 'provider'
   | 'unavailable';
+
+export type CatalogPlaybackTier =
+  | 'Verified direct playable video'
+  | 'Authorized embeddable player'
+  | 'No playable source currently available'
+  | 'Unavailable or incomplete source';
 
 export type ResolvedPlaybackSource = {
   id: string;
@@ -134,6 +138,7 @@ export type ResolvedPlaybackSource = {
 export type PlaybackClassification = {
   status: PlaybackStatus;
   sourceCategory: CatalogSourceCategory;
+  playbackTier: CatalogPlaybackTier;
   label: string;
   shortLabel: string;
   actionLabel: string;
@@ -144,12 +149,57 @@ export type PlaybackClassification = {
   externalProviders: WatchProvider[];
 };
 
+export type HostedVideoStatus =
+  | 'queued'
+  | 'uploading'
+  | 'processing'
+  | 'encoding'
+  | 'ready'
+  | 'failed';
+
+export type HostedVideoAsset = {
+  id: string;
+  provider: 'bunny-stream';
+  videoGuid: string;
+  title: string;
+  tmdbId?: number;
+  linkedSourceId?: string;
+  status: HostedVideoStatus;
+  encodeProgress: number;
+  hlsUrl?: string;
+  embedUrl?: string;
+  runtimeSeconds?: number;
+  rightsConfirmed: boolean;
+  rightsLabel: string;
+  rightsUrl: string;
+  rightsNote: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SourceRuntimeStatus = {
+  sourceId: string;
+  url: string;
+  urlCheckOk?: boolean;
+  urlCheckAt?: string;
+  urlCheckFormat?: string;
+  urlCheckError?: string;
+  browserPlaybackOk?: boolean;
+  browserPlaybackAt?: string;
+  browserPlaybackError?: string;
+};
+
 export type FreeFilm = {
   id: string;
   tmdbId?: number;
   title: string;
   year: number;
+  language?: string;
   genres?: string[];
+  addedAt?: string;
   posterUrl?: string;
   posterPath?: string;
   backdropPath?: string;
@@ -163,6 +213,7 @@ export type FreeFilm = {
   rightsLabel: string;
   rightsUrl: string;
   rightsNote: string;
+  licenseCompatibility?: 'verified-open' | 'requires-review' | 'incompatible';
   attribution: string;
   runtimeSeconds: number;
   completeness: 'complete' | 'incomplete';
@@ -177,6 +228,67 @@ export type FreeFilm = {
   excerpts: { label: string; start: number; end: number }[];
   isCustom?: boolean;
   featured?: boolean;
+  linkedSourceId?: string;
+  hostedAssetId?: string;
+  hostedProvider?: 'bunny-stream';
+  hostedVideoGuid?: string;
+  hostedStatus?: HostedVideoStatus;
+};
+
+export type DiscoveredMediaStream = {
+  kind: 'mp4' | 'webm' | 'hls' | 'embed';
+  url: string;
+  label: string;
+  probeOk: boolean;
+  probeStatus?: number;
+  contentType?: string;
+  rangeSupported?: boolean;
+  corsSupported?: boolean;
+  codecs?: string[];
+  moovPosition?: 'start' | 'end' | 'unknown';
+  error?: string;
+};
+
+export type DiscoveredSourceCandidate = {
+  candidateId: string;
+  sourceRepository: 'Internet Archive' | 'Wikimedia Commons';
+  identifier: string;
+  title: string;
+  year: number;
+  language: string;
+  genres: string[];
+  description: string;
+  itemUrl: string;
+  posterUrl?: string;
+  runtimeSeconds: number;
+  contentType: 'feature' | 'short';
+  license: {
+    compatible: boolean;
+    status: 'verified-open' | 'incompatible' | 'unclear';
+    normalizedLabel: string;
+    licenseUrl: string;
+    attributionRequired: boolean;
+    reason: string;
+  };
+  attribution: string;
+  playerType: 'mp4' | 'hls' | 'embed';
+  primaryUrl: string;
+  fallbackUrls: string[];
+  qualitySources: QualityVariant[];
+  embedUrl?: string;
+  subtitles: SubtitleTrack[];
+  streams: DiscoveredMediaStream[];
+  primaryProbeOk: boolean;
+  primaryProbeError?: string;
+};
+
+export type RejectedDiscoveryCandidate = {
+  sourceRepository: 'Internet Archive' | 'Wikimedia Commons';
+  identifier: string;
+  title: string;
+  year?: number;
+  itemUrl: string;
+  reason: string;
 };
 
 export type SourceProbe = {
@@ -186,6 +298,7 @@ export type SourceProbe = {
   contentLength?: number;
   acceptRanges?: string;
   rangeSupported?: boolean;
+  corsSupported?: boolean;
   signature?: string;
   moovPosition?: 'start' | 'end' | 'unknown';
   codecs?: string[];
@@ -204,6 +317,7 @@ export type CatalogAuditEntry = {
   status?: number;
   contentType?: string;
   rangeSupported?: boolean;
+  corsSupported?: boolean;
   codecs?: string[];
   error?: string;
 };
