@@ -1,0 +1,172 @@
+.aurora-install-banner {
+  position: fixed;
+  z-index: 10000;
+  left: auto;
+  right: 20px;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: min(390px, calc(100vw - 32px));
+  padding: 13px 16px;
+  color: #f2f7ff;
+  background: rgba(11, 19, 41, 0.9);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(110, 231, 255, 0.24);
+  border-radius: 18px;
+  box-shadow: 0 18px 50px rgba(2, 6, 18, 0.68), 0 0 30px rgba(46, 230, 197, 0.12);
+  font-family: inherit;
+  animation: aurora-install-in 0.28s ease-out both;
+}
+
+.aurora-install-icon {
+  width: 52px;
+  height: 52px;
+  flex: 0 0 52px;
+  border-radius: 14px;
+  object-fit: cover;
+  border: 1px solid rgba(110, 231, 255, 0.22);
+}
+
+.aurora-install-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aurora-install-copy strong {
+  font-family: 'Outfit', sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.aurora-install-copy span,
+.aurora-install-copy small {
+  color: #b4c5de;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.aurora-install-action {
+  border: 0;
+  border-radius: 999px;
+  padding: 9px 15px;
+  min-height: 38px;
+  color: #04101c;
+  background: linear-gradient(120deg, #2ee6c5, #6ee7ff);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.2s, filter 0.2s;
+}
+
+.aurora-install-action:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.06);
+}
+
+.aurora-install-close {
+  align-self: flex-start;
+  border: 0;
+  min-width: 32px;
+  min-height: 32px;
+  display: grid;
+  place-items: center;
+  color: #93a8c7;
+  background: transparent;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.aurora-install-close:hover {
+  color: #f2f7ff;
+}
+
+@keyframes aurora-install-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 760px) {
+  .aurora-install-banner {
+    bottom: calc(74px + env(safe-area-inset-bottom));
+    left: 12px;
+    right: 12px;
+    padding: 12px 14px;
+    gap: 11px;
+  }
+  .aurora-install-icon { width: 46px; height: 46px; flex-basis: 46px; }
+  .aurora-install-copy strong { font-size: 15px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora-install-banner { animation: none; }
+}
+
+.aurora-status-pill {
+  position: fixed;
+  top: 84px;
+  right: 16px;
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(34, 24, 12, 0.9);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(245, 185, 66, 0.45);
+  color: #ffe3b0;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+.aurora-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f5b942;
+}
+
+.aurora-update-banner {
+  position: fixed;
+  z-index: 10001;
+  left: 16px;
+  right: 16px;
+  top: 84px;
+  max-width: 440px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: rgba(11, 19, 41, 0.92);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(46, 230, 197, 0.42);
+  color: #f2f7ff;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55);
+}
+
+.aurora-update-banner strong { display: block; font-size: 13px; font-family: 'Outfit', sans-serif; }
+.aurora-update-banner span { display: block; font-size: 11px; color: #b4c5de; margin-top: 2px; }
+.aurora-update-actions { display: flex; align-items: center; gap: 8px; }
+
+.aurora-update-btn {
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 14px;
+  background: linear-gradient(120deg, #2ee6c5, #6ee7ff);
+  color: #04101c;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
